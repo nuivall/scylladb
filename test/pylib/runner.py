@@ -324,6 +324,9 @@ def coverage_enabled(config: pytest.Config, build_mode: str, suite_config: TestS
     if suite_config is None or not suite_config.cfg.get("coverage", True):
         return False
     options = config.option
+    if getattr(options, "coverage_per_test", None):
+        # --coverage-per-test points LLVM_PROFILE_FILE in os.environ at the running test's own directory.
+        return False
     return build_mode == "coverage" or (options.coverage and (not options.coverage_modes or build_mode in options.coverage_modes))
 
 
