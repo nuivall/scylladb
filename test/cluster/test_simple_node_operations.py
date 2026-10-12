@@ -17,12 +17,12 @@ dtests' teardown did.
 import asyncio
 
 import pytest
+from cassandra import ConsistencyLevel
+from cassandra.query import SimpleStatement
 
 from test import DEBUG_MODES
 from test.cluster.util import run_nodetool, stop_servers_gracefully
 from test.pylib.scylla_cluster_manager import ScyllaClusterManager
-from cassandra import ConsistencyLevel
-from cassandra.query import SimpleStatement
 
 
 # Like the dtests' nodes, new keyspaces use vnodes by default, 256 per node.
@@ -130,9 +130,6 @@ async def test_persist_small_columns(manager: ScyllaClusterManager):
         res = [list(r) for r in cql.execute(SimpleStatement(f"SELECT c0 FROM keyspace1.standard1 WHERE key = 0x{key.hex()}",
                                                             consistency_level=ConsistencyLevel.ONE))]
         assert res == [[val]], f"Expected [[{val!r}]] for key 0x{key.hex()}, got {res}"
-
-
-############################################################################
 
 
 ############################################################################
