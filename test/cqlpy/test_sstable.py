@@ -171,3 +171,19 @@ def test_varint_with_redundant_sign_bytes_clustering_key(cql, test_keyspace, scy
         if order == "DESC":
             cks.reverse()
         assert cks == [1, 2]
+
+# Reproduces issue #6995: dropping a table that has both flushed sstables and
+# unflushed data in the memtable failed an assertion on commitlog replay
+# positions when auto_snapshot is disabled - which is how test servers run
+# (with auto_snapshot enabled, the drop flushes the memtable first).
+def test_drop_table_with_sstables_and_memtable(cql, test_keyspace):
+    with new_test_table(cql, test_keyspace, "p int, c int, v text, PRIMARY KEY (p, c)") as table:
+        insert = cql.prepare(f"INSERT INTO {table} (p, c, v) VALUES (?, ?, ?)")
+        for c in range(10):
+            cql.execute(insert, [0, c, 'x'])
+        nodetool.flush(cql, table)
+        for c in range(10, 20):
+            cql.execute(insert, [0, c, 'x'])
+        cql.execute(f"DROP TABLE {table}")
+        cql.execute(f"CREATE TABLE {table} (p int, c int, v text, PRIMARY KEY (p, c))")
+        assert list(cql.execute(f"SELECT * FROM {table}")) == []
