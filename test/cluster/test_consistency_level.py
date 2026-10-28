@@ -18,7 +18,6 @@ from test.cluster.node_helpers import DTEST_CONFIG, create_ks, dtest_session, ex
 from test.pylib.scylla_cluster_manager import ScyllaClusterManager
 
 CL = ConsistencyLevel
-KEYS = range(10)
 
 
 # The TestSimpleCluster dtests: generate_cluster_topology(rack_num=3)
@@ -45,6 +44,41 @@ def simple_query_validate(session, read_keys: int, query: str, read_cls_pass, re
             list(session.execute(SimpleStatement(query, consistency_level=cl)))
 
 
+def insert_keys(session, keys):
+    for val in keys:
+        session.execute(SimpleStatement(f"insert into ks.test1  (k,c) values ({val},{val})", consistency_level=CL.ALL))
+
+
+async def simple_query(manager: ScyllaClusterManager, ks_rf: int, read_cls_pass, read_cls_fail) -> None:
+    """test_simple_rf_<n>_query(): 99 keys at ALL through node1, then a full
+    scan and an IN query of 10 keys at each level through sessions to each
+    node (non-exclusive, as patient_cql_connection)."""
+    servers = await simple_prepare_cluster(manager, ks_rf)
+    clusters = [manager.con_gen([s.ip_addr]) for s in servers]
+    try:
+        sessions = [c.connect() for c in clusters]
+        keys = range(1, 100)
+        insert_keys(sessions[0], keys)
+        for session in sessions:
+            simple_query_validate(session, len(keys), "SELECT * FROM ks.test1", read_cls_pass, read_cls_fail)
+            simple_query_validate(session, 10, "SELECT * FROM ks.test1 where k in (1,10,20,30,40,50,60,70,80,90) ", read_cls_pass, read_cls_fail)
+    finally:
+        for c in clusters:
+            c.shutdown()
+# Ported from scylla-dtest simple_cluster_driver_test.py::TestSimpleCluster::test_simple_rf_3_query.
+# RF 3 on three nodes: full scans and IN queries succeed at every level
+# through every node.
+@pytest.mark.skip_mode(mode=["dev", "sanitize", *DEBUG_MODES], reason="scylla-dtest gates on it in release mode only")
+async def test_simple_rf_3_query(manager: ScyllaClusterManager):
+    await simple_query(manager, 3, [CL.ONE, CL.TWO, CL.THREE, CL.QUORUM, CL.ALL], [])
+
+
+# Ported from scylla-dtest simple_cluster_driver_test.py::TestSimpleCluster::test_simple_rf_1_query.
+# RF 1 on three nodes: full scans and IN queries succeed at ONE, QUORUM and
+# ALL through every node, and fail with Unavailable at TWO and THREE.
+@pytest.mark.skip_mode(mode=["dev", "sanitize", *DEBUG_MODES], reason="scylla-dtest gates on it in release mode only")
+async def test_simple_rf_1_query(manager: ScyllaClusterManager):
+    await simple_query(manager, 1, [CL.ONE, CL.QUORUM, CL.ALL], [CL.TWO, CL.THREE])
 
 
 # Availability by consistency level as the nodes go down one by one, ported
@@ -174,10 +208,6 @@ async def stop_and_wait_other_notice(manager: ScyllaClusterManager, server):
     await manager.server_stop_gracefully(server.server_id)
     for other in await manager.running_servers():
         await manager.server_not_sees_other_server(other.ip_addr, server.ip_addr)
-
-
-
-
 
 
 # Ported from scylla-dtest cql_tests.py::TestMiscellaneousCQL::test_query_failed_when_node_is_down.
