@@ -16,6 +16,7 @@
 #include <seastar/core/smp.hh>
 #include <seastar/core/condition-variable.hh>
 #include <seastar/core/on_internal_error.hh>
+#include <seastar/core/sim.hh>
 #include <seastar/util/defer.hh>
 #include "seastarx.hh"
 
@@ -150,10 +151,14 @@ class error_injection {
         condition_variable received_message_cv;
         error_injection_parameters parameters;
         sstring injection_name;
+        // If set, each entry fires with this probability, decided by the
+        // seeded seastar::sim fault stream, so runs are reproducible.
+        std::optional<double> probability;
 
         explicit injection_shared_data(error_injection_parameters parameters, std::string_view injection_name)
             : parameters(std::move(parameters))
             , injection_name(injection_name)
+            , probability(get<double>("probability"))
             {}
 
         template <typename T>
@@ -366,6 +371,13 @@ private:
         return &it->second;
     }
 
+    // An injection enabled with the "probability" parameter fires only on
+    // some entries; see injection_shared_data::probability.
+    static bool fires(const injection_data& data) noexcept {
+        auto p = data.shared_data->probability;
+        return !p || seastar::sim::chance(seastar::sim::stream::fault, *p);
+    }
+
 public:
     // \brief Returns true iff the injection is enabled.
     // \param name error injection name to check
@@ -409,6 +421,9 @@ public:
             return false;
         }
         auto* data = get_data(name);
+        if (!fires(*data)) {
+            return false;
+        }
         ++data->shared_data->enter_count;
         if (is_one_shot(name)) {
             disable(name);
@@ -548,6 +563,9 @@ public:
         if (data->is_ongoing_oneshot()) {
             // There is ongoing one-shot injection, so this one is not triggered.
             // It is not removed from _enabled to keep the data associated with the injection as long as it is needed.
+            co_return;
+        }
+        if (!fires(*data)) {
             co_return;
         }
 
