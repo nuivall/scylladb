@@ -16,9 +16,9 @@ lister::lister(file f, dir_entry_types type, walker_type walker, filter_type fil
         , _walker(std::move(walker))
         , _filter(std::move(filter))
         , _expected_type(std::move(type))
-        , _listing_done(_f.list_directory([this] (directory_entry de) { return visit(de); }).done())
         , _dir(std::move(dir))
-        , _show_hidden(do_show_hidden) {}
+        , _show_hidden(do_show_hidden)
+        , _listing_done(_f.list_directory([this] (directory_entry de) { return visit(de); }).done()) {}
 
 future<> lister::visit(directory_entry de) {
     return refresh_type(std::move(de)).then([this] (directory_entry de) {

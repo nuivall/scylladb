@@ -47,9 +47,11 @@ private:
     walker_type _walker;
     filter_type _filter;
     dir_entry_types _expected_type;
-    future<> _listing_done;
+    // Initialized before _listing_done: list_directory() may call visit(),
+    // which reads them, before it returns.
     fs::path _dir;
     show_hidden _show_hidden;
+    future<> _listing_done;
 
 public:
     /**
