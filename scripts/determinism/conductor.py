@@ -43,7 +43,7 @@ import time
 CLUSTER_FILE_SIZE = 192 << 20
 
 
-def start_nodes(run_dir, nodes, sim_args_for):
+def start_nodes(run_dir, nodes, sim_args_for, nemesis=None):
     shared = run_dir / "cluster.state"
     shared.unlink(missing_ok=True)
     with open(shared, "wb") as f:
@@ -58,6 +58,10 @@ def start_nodes(run_dir, nodes, sim_args_for):
         log = open(node_dir / "output.txt", "wb")
         # Virtual time from the first clock read (see seastar/src/core/sim.cc).
         env = dict(os.environ, SEASTAR_SIM_CLOCK="1")
+        if nemesis:
+            nemesis_file = run_dir / "nemesis.conf"
+            nemesis_file.write_text("".join(f"{k}={v}\n" for k, v in sorted(nemesis.items())))
+            env["SEASTAR_SIM_NEMESIS"] = str(nemesis_file)
         procs.append((subprocess.Popen(argv, cwd=node_dir, stdout=log, stderr=subprocess.STDOUT, env=env,
                                        start_new_session=True), log, argv))
     return procs
@@ -96,12 +100,16 @@ def main():
     parser.add_argument("--run-dir", help="directory for node outputs and repro files")
     parser.add_argument("--replay", help="run directory of an earlier run to reproduce")
     parser.add_argument("--timeout", type=float, default=600, help="seconds before the cluster is killed")
+    parser.add_argument("--nemesis", default="",
+                        help="faults to inject, as key=value,... (interval_ms, partition, partition_min_ms,"
+                             " partition_max_ms, reset); see seastar/src/core/sim.cc")
     args = parser.parse_args()
 
     if args.replay:
         old = pathlib.Path(args.replay).resolve()
         manifest = json.loads((old / "cluster.json").read_text())
         nodes = manifest["nodes"]
+        nemesis = manifest.get("nemesis", {})
         run_dir = pathlib.Path(args.run_dir or f"{old}.replay").resolve()
         run_dir.mkdir(parents=True, exist_ok=True)
         repro = [old / f"node-{i}.repro" for i in range(len(nodes))]
@@ -112,24 +120,26 @@ def main():
         if not args.node or not args.run_dir:
             parser.error("give --node for every node and --run-dir, or --replay")
         nodes = args.node
+        nemesis = dict(kv.split("=", 1) for kv in args.nemesis.split(",") if kv)
         seed = args.seed if args.seed is not None else int.from_bytes(os.urandom(4), "little")
         run_dir = pathlib.Path(args.run_dir).resolve()
         run_dir.mkdir(parents=True, exist_ok=True)
-        (run_dir / "cluster.json").write_text(json.dumps({"nodes": nodes, "seed": seed, "chaos": args.chaos}, indent=2))
+        (run_dir / "cluster.json").write_text(json.dumps({"nodes": nodes, "seed": seed, "chaos": args.chaos,
+                                                          "nemesis": nemesis}, indent=2))
 
         def sim_args_for(i):
             return ["--sim-mode", "deterministic", "--sim-seed", str(seed), "--sim-chaos", str(args.chaos),
                     "--sim-repro-out", str(run_dir / f"node-{i}.repro")]
         print(f"cluster seed {seed}, chaos {args.chaos}, {len(nodes)} nodes, run dir {run_dir}")
 
-    procs = start_nodes(run_dir, nodes, sim_args_for)
+    procs = start_nodes(run_dir, nodes, sim_args_for, nemesis)
     codes = wait_nodes(procs, args.timeout)
     ok = all(c == 0 for c in codes)
     for i, c in enumerate(codes):
         print(f"node {i}: exit {c}, output {run_dir / f'node-{i}' / 'output.txt'}")
     if not args.replay:
         (run_dir / "cluster.json").write_text(json.dumps(
-            {"nodes": nodes, "seed": seed, "chaos": args.chaos, "exit": codes}, indent=2))
+            {"nodes": nodes, "seed": seed, "chaos": args.chaos, "nemesis": nemesis, "exit": codes}, indent=2))
     print("OK" if ok else "FAILED", f"(replay with: {sys.argv[0]} --replay {run_dir})" if not args.replay else "")
     return 0 if ok else 1
 
