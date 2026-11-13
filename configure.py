@@ -845,6 +845,9 @@ arg_parser.add_argument('--tests-debuginfo', action='store', dest='tests_debugin
                         help='Enable(1)/disable(0)compiler debug information generation for tests')
 arg_parser.add_argument('--perf-tests-debuginfo', action='store', dest='perf_tests_debuginfo', type=int, default=0,
                         help='Enable(1)/disable(0)compiler debug information generation for perf tests')
+arg_parser.add_argument('--sim-clock', dest='sim_clock', action=argparse.BooleanOptionalAction, default=True,
+                        help='Build seastar with Seastar_SIM_CLOCK, so that --sim-mode deterministic can run on virtual'
+                             ' time (docs/dev/deterministic-runtime.md); adds about 2ns to each clock read')
 arg_parser.add_argument('--split-dwarf', dest='split_dwarf', action='store_true', default=False,
                         help='use of split dwarf (https://gcc.gnu.org/wiki/DebugFission) to speed up linking')
 arg_parser.add_argument('--enable-alloc-failure-injector', dest='alloc_failure_injector', action='store_true', default=False,
@@ -2364,6 +2367,10 @@ def configure_seastar(build_dir, mode, mode_config, compiler_cache=None):
         seastar_cmake_args += ['-DSeastar_ALLOC_FAILURE_INJECTION=ON']
     if args.seastar_debug_allocations:
         seastar_cmake_args += ['-DSeastar_DEBUG_ALLOCATIONS=ON']
+    if args.sim_clock:
+        # Lets --sim-mode deterministic run on virtual time
+        # (docs/dev/deterministic-runtime.md).
+        seastar_cmake_args += ['-DSeastar_SIM_CLOCK=ON']
     if mode_config['build_seastar_shared_libs']:
         seastar_cmake_args += ['-DBUILD_SHARED_LIBS=ON']
 

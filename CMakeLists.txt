@@ -169,6 +169,10 @@ else()
     set(Seastar_UNUSED_RESULT_ERROR ON CACHE BOOL "" FORCE)
     set(Seastar_OPENSSL OFF CACHE BOOL "" FORCE)
     set(Seastar_LTTNG OFF CACHE BOOL "" FORCE)
+    # Lets --sim-mode deterministic run on virtual time
+    # (docs/dev/deterministic-runtime.md).
+    option(Scylla_SIM_CLOCK "Build seastar with Seastar_SIM_CLOCK" ON)
+    set(Seastar_SIM_CLOCK ${Scylla_SIM_CLOCK} CACHE BOOL "" FORCE)
     # Match configure.py's build_seastar_shared_libs: Debug and Dev
     # build Seastar as a shared library, others build it static.
     if(CMAKE_BUILD_TYPE STREQUAL "Debug" OR CMAKE_BUILD_TYPE STREQUAL "Dev")
