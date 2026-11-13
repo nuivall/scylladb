@@ -1,104 +1,106 @@
 # Deterministic runtime mode (experimental)
 
 Goal: exploratory testing of Scylla in the style of FoundationDB simulation,
-Redpanda R2 and Antithesis. A failing run must be replayable, and the space
-of timings and faults must be searched efficiently, AFL style.
+Redpanda R2 and Antithesis.  The space of timings and faults is searched
+(at random or AFL style), and every run can be reproduced exactly.
 
 ## Status
 
-Implemented: the decision source with seed and tape replay; chaos mode;
-deterministic mode for a single process (virtual time, `sim` reactor
-backend, shard pacer, ordered startup and shutdown); seeded Scylla RNGs;
-probabilistic error injections; `--sim-seed` for cluster tests; the
-checker.  Verified: `randomized_nemesis_test` and seastar's
-`sim_workload` (up to 4 shards) are reproducible across runs.
+Implemented: the seastar decision source and `--sim-mode deterministic`
+for a single process (virtual time, `sim` reactor backend, shard pacer,
+ordered startup and shutdown, chaos levels); repro files; seeded Scylla
+RNGs; probabilistic error injections; the determinism checker and the
+fuzzer.  Verified reproducible: `randomized_nemesis_test`, seastar's
+`sim_workload` (up to 4 shards) and `sim_bugs`, with ASLR on or off.
 
-Not built yet: fuzzer input as a decision source, coverage-guided
-mutation, network simulation, the multi-node conductor.  Deterministic
-mode passes real network sockets to epoll, so it is not deterministic for
-programs that use the network.
+Not built yet: network simulation and the multi-node conductor.  A
+process in deterministic mode still talks to real network sockets through
+epoll, so runs that use the network are not reproducible.
 
-## One decision source
+## Decisions
 
-Every nondeterministic choice the runtime makes goes through a single
-per-shard *decision source* in Seastar (`seastar::sim`):
+Every choice the runtime makes for testing goes through a per-shard
+decision source in seastar (`seastar::sim`).  Choice points draw from
+named streams, each with its own generator derived from
+`(seed, shard, stream)`:
 
-    unsigned decide(stream, n)   // value in [0, n)
+| stream     | what it decides                                           |
+|------------|-----------------------------------------------------------|
+| `tasks`    | position of a newly queued task                           |
+| `preempt`  | number of preemption checks until the next preemption     |
+| `smp`      | whether to deliver cross-shard messages on this poll      |
+| `io`       | virtual latency of a storage I/O; reaping on this poll    |
+| `timers`   | extra delay of an armed timer                             |
+| `fault`    | whether a fault point (e.g. an error injection) fires     |
+| `user`     | application randomness (`utils::random_seed()`)           |
+| `schedule` | which shard runs next                                     |
 
-Choice points ("streams"):
+Never add a perturbation that reads the real clock, `std::random_device`
+or an unseeded RNG: it would make runs irreproducible.
 
-| stream        | what it decides                                          |
-|---------------|----------------------------------------------------------|
-| `tasks`       | position of a newly queued task in its task queue        |
-| `preempt`     | whether to preempt after the current task                |
-| `smp`         | whether to deliver cross-shard messages on this poll     |
-| `io`          | whether to reap I/O completions on this poll; latency    |
-| `timers`      | extra delay added to an expiring timer                   |
-| `fault`       | whether a named fault point fires (error injection,      |
-|               | disk error, network drop/delay/partition, node crash)    |
+## Deterministic mode
 
-A source is fed in one of three ways:
+`--sim-mode deterministic --sim-seed N --sim-chaos C`:
 
-* **seed** – each stream is an independent PRNG derived from
-  `(seed, shard, stream)`, so adding draws to one stream does not shift the
-  others;
-* **tape** – decisions are recorded to a file and can be replayed exactly.
-  Replay by tape survives code changes that alter the number of draws better
-  than replay by seed;
-* **fuzzer input** – decisions are consumed from a byte buffer supplied by a
-  coverage-guided fuzzer (AFL++/libFuzzer style mutation); when the buffer is
-  exhausted the source falls back to the seed.
+* virtual time: `clock_gettime`, `gettimeofday` and `time` are overridden
+  for the whole executable (`Seastar_SIM_CLOCK`, on in all build modes;
+  `configure.py --no-sim-clock` turns it off), so `std::chrono`,
+  `lowres_clock`, `db_clock`, `gc_clock` all follow virtual time; an idle
+  shard parks and time jumps to the earliest deadline once all shards are
+  idle;
+* storage I/O and syscall-thread work run synchronously; completions are
+  delivered after a decided virtual latency;
+* shards run one at a time, the next one chosen by decision; startup and
+  shutdown phases run in shard order;
+* preemption: `need_preempt()` counts preemption checks and reports
+  preemption after a decided number of them, sticky until the reactor
+  resets the monitor, like the task quota timer does.
 
-## Modes
+The chaos level `C` in [0, 1] scales the perturbations: at 0 tasks run in
+FIFO order and preemption is rare (up to 2^16 checks); at 1 every new task
+is shuffled, preemption comes within 2^5 checks, and cross-shard delivery,
+I/O reaping and timers are delayed often.  Every level is deterministic.
 
-* **off** – production. A single predictable branch per choice point.
-* **chaos** (track A) – decisions perturb a normal, real-time run. Works on
-  any test including multi-process cluster tests; a failing seed is logged
-  and replay is best effort.
-* **deterministic** (tracks B and C) – in addition to the decisions:
-  * virtual time: `clock_gettime`, `gettimeofday` and `time` are interposed,
-    so `std::chrono`, `lowres_clock`, `db_clock`, `gc_clock` all follow a
-    virtual clock; an idle reactor jumps to the next timer instead of
-    sleeping; the task quota and stall detector timers are off and
-    preemption comes from the `preempt` stream;
-  * blocking work (syscall thread pool, file I/O) completes synchronously,
-    and completions are released in decided order with decided latency;
-  * shards of one process run one at a time, the next one chosen by
-    decision (lock-step pacing);
-  * all Scylla RNGs come from one per-shard engine seeded by the source.
+## Reproducing a run
 
-## Multi-node (track C)
+A run is identified by its **repro file**: the build ids (of the
+executable and its libraries), seed and parameters, optional overrides of
+single decisions (`shard stream index value`, used by the fuzzer), and the
+decision count and hash each shard ended with.  `--sim-repro-out FILE`
+writes it; `--sim-repro FILE` (with the same command line otherwise)
+replays the run, refuses a different build, and aborts if any shard ends
+with a different hash, so a repro that does not reproduce fails loudly.
+`--sim-decision-log PREFIX` logs every decision per shard, for debugging.
 
-A *conductor* process owns global virtual time and the network:
+## Exploring
 
-* each node runs in deterministic mode and executes a step only when the
-  conductor grants it; the conductor picks the next node by decision;
-* nodes use a `sim` Seastar network stack whose sockets are message
-  channels through the conductor, which decides delivery order, latency,
-  drops and partitions;
-* the conductor injects node crash/restart and disk faults from the `fault`
-  stream;
-* workload clients must be inside the simulation (a sim participant) to
-  keep the run deterministic; a real-time external driver downgrades the run
-  to chaos mode.
+* `scripts/determinism/fuzz.py` runs a program over and over: fresh seeds
+  at random chaos levels, and corpus entries with a few decisions
+  overridden; runs reaching new coverage (or new `--signal` output) join
+  the corpus; failures are saved with their repro file and a `replay.sh`.
+* `seastar/tests/unit/sim_bugs.cc` has planted interleaving bugs.  Hits in
+  600 rounds, 3 shards:
+
+  | bug     | normal run | chaos 0 | 0.25 | 0.5 | 1   |
+  |---------|------------|---------|------|-----|-----|
+  | preempt | 7          | 99      | 281  | 600 | 600 |
+  | smp     | 0          | 0       | 22   | 43  | 82  |
+  | io      | 0          | 319     | 298  | 282 | 293 |
+  | wakeup  | 0          | 0       | 0    | 0   | 0   |
 
 ## Proving determinism
 
-`scripts/determinism/check.py` runs a command twice with the same seed and
-compares:
+`scripts/determinism/check.py` runs a command several times and compares
+the per-shard decision hashes, output lines, LLVM coverage counters (the
+binary needs `-fprofile-update=atomic`) and Intel PT branch traces
+(reporting the first divergent branch).  It reports inconclusive when PT
+loses trace data.
 
-1. LLVM coverage counters (coverage build) – cheap, whole program;
-2. a per-shard schedule hash printed by the runtime (sequence of task types
-   and decisions) – localises the first divergent step;
-3. Intel PT control-flow traces (`perf record -e intel_pt//u`, ASLR off,
-   failing on lost trace data) – instruction-exact first divergence.
+## Multi-node (planned)
 
-The checker must first be shown to report divergence on a nondeterministic
-baseline.
-
-## Exploration metric
-
-Known historical races are reintroduced as canaries; time-to-find under
-chaos/deterministic fuzzing is compared with plain debug-mode task shuffling.
-Coverage (LLVM counters, later PT edges) is the fitness signal for
-profile-guided mutation of decision tapes.
+A conductor process will own global virtual time and the network: nodes
+run in deterministic mode and step only when the conductor grants it;
+they use a `sim` network stack whose sockets are channels through the
+conductor, which decides delivery order, latency, drops and partitions,
+and injects node crashes and disk faults.  Workload clients run inside the
+simulation as paced participants.

@@ -8,13 +8,11 @@
 """
 import asyncio
 import copy
-import hashlib
 import importlib
 import logging
 import pathlib
 import uuid
 from collections import ChainMap
-from dataclasses import dataclass
 from functools import reduce
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, NamedTuple, Optional, Set, Union
 
@@ -53,29 +51,6 @@ class ReplaceConfig(NamedTuple):
     wait_dead: bool = True
 
 
-@dataclass(frozen=True)
-class SimOptions:
-    """Runs every server with the seastar decision source in chaos mode
-       (see docs/dev/deterministic-runtime.md).  Each server gets its own
-       seed, derived from the test seed and the order in which servers are
-       added, so that a run can be repeated with the same perturbations."""
-    seed: int
-    intensity: Optional[float] = None
-    fault_probability: Optional[float] = None
-
-    def server_seed(self, index: int) -> int:
-        digest = hashlib.sha256(f"{self.seed}:{index}".encode()).digest()
-        return int.from_bytes(digest[:4], "little")
-
-    def cmdline(self, index: int) -> list[str]:
-        args = ["--sim-mode", "chaos", "--sim-seed", str(self.server_seed(index))]
-        if self.intensity is not None:
-            args += ["--sim-intensity", str(self.intensity)]
-        if self.fault_probability is not None:
-            args += ["--sim-fault-probability", str(self.fault_probability)]
-        return args
-
-
 class ScyllaCluster:
     """A cluster of Scylla servers providing an API for changes"""
     # pylint: disable=too-many-instance-attributes
@@ -89,8 +64,7 @@ class ScyllaCluster:
                  config_options: dict[str, Any],
                  append_env: dict[str, str],
                  scylla_exe: str,
-                 save_log_on_success: bool = False,
-                 sim_options: Optional[SimOptions] = None) -> None:
+                 save_log_on_success: bool = False) -> None:
         self.logger = logger
         self.vardir = vardir
         self.mode = mode
@@ -100,10 +74,6 @@ class ScyllaCluster:
         self.append_env = append_env
         self.scylla_exe = scylla_exe
         self.save_log_on_success = save_log_on_success
-        self.sim_options = sim_options
-        # Number of servers added so far; makes per-server decision-source
-        # seeds independent of IP addresses and server ids.
-        self.sim_server_count = 0
         self.host_registry = HostRegistry()
         self.leased_ips = set[IPAddress]()
         self.name = str(uuid.uuid1())
@@ -239,15 +209,10 @@ class ScyllaCluster:
 
             # Every source of cmdline options in one chain, in increasing
             # order of priority.
-            sim_cmdline = []
-            if self.sim_options is not None:
-                sim_cmdline = self.sim_options.cmdline(self.sim_server_count)
-                self.sim_server_count += 1
             cmdline_options = reduce(merge_cmdline_options, [
                 SCYLLA_CMDLINE_OPTIONS,
                 version.argv,
                 self.cmdline_options,
-                sim_cmdline,
                 cmdline or [],
                 self.cmdline_options_override,
             ])
