@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import pathlib
@@ -43,7 +44,7 @@ from test.pylib.db.writer import SQLiteWriter, DEFAULT_DB_NAME, HOST_INFO_TABLE
 from test.pylib.host_registry import HostRegistry
 from test.pylib.s3_proxy import S3ProxyServer
 from test.pylib.s3_server_mock import MockS3Server
-from test.pylib.scylla_cluster import ScyllaCluster
+from test.pylib.scylla_cluster import ScyllaCluster, SimOptions
 from test.pylib.scylla_server import merge_cmdline_options
 from test.pylib.skip_reason_plugin import skip_marker
 from test.pylib.testpy_logs import FAILED_TEST_DIR, PYTEST_TESTS_LOGS_FOLDER, finish_session_log, \
@@ -93,6 +94,15 @@ def pytest_addoption(parser: pytest.Parser) -> None:
                      help='Switch on gathering cgroup metrics')
     parser.addoption('--random-seed', action="store",
                      help="Random number generator seed to be used by boost tests")
+    parser.addoption('--sim-seed', action="store", type=int, default=None,
+                     help="Run Scylla servers with the seastar decision source in chaos mode, seeded from this"
+                          " value and the test name, and seed Python's `random` the same way, so that a failing"
+                          " exploratory run can be repeated (see docs/dev/deterministic-runtime.md)")
+    parser.addoption('--sim-intensity', action="store", type=float, default=None,
+                     help="Scales the chaos-mode perturbation probabilities, in [0, 1] (implies nothing without"
+                          " --sim-seed)")
+    parser.addoption('--sim-fault-probability', action="store", type=float, default=None,
+                     help="Probability that a seastar::sim fault point fires (implies nothing without --sim-seed)")
 
     # Following option is to use with bare pytest command.
     #
@@ -204,6 +214,20 @@ def _build_test_mock(item: pytest.Item) -> SimpleNamespace:
             test_file_name=file_name,
         ),
     )
+
+
+def sim_test_seed(sim_seed: int, test_name: str) -> int:
+    """The seed of one test, derived from --sim-seed and the test name."""
+    digest = hashlib.sha256(f"{sim_seed}:{test_name}".encode()).digest()
+    return int.from_bytes(digest[:8], "little")
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    # With --sim-seed, the test's own randomness (workload, chosen keys,
+    # pauses) is seeded too, so the run can be repeated.
+    if (sim_seed := item.config.getoption("--sim-seed")) is not None:
+        random.seed(sim_test_seed(sim_seed, item.nodeid))
 
 
 @pytest.hookimpl(wrapper=True)
@@ -326,6 +350,15 @@ def testpy_cluster_factory(request: pytest.FixtureRequest,
 
     @asynccontextmanager
     async def cluster_for_test(node: _pytest.nodes.Node, test_name: str) -> AsyncGenerator[ScyllaCluster]:
+        sim_options = None
+        if options.sim_seed is not None:
+            sim_options = SimOptions(
+                seed=sim_test_seed(options.sim_seed, test_name),
+                intensity=options.sim_intensity,
+                fault_probability=options.sim_fault_probability,
+            )
+            testpy_logger.info("Chaos mode for test %s: --sim-seed %s, cluster seed %s",
+                               test_name, options.sim_seed, sim_options.seed)
         node.stash[CLUSTER_KEY] = cluster = ScyllaCluster(
             logger=testpy_logger,
             vardir=suite_log_dir,
@@ -336,6 +369,7 @@ def testpy_cluster_factory(request: pytest.FixtureRequest,
             append_env=base_env,
             scylla_exe=scylla_binary,
             save_log_on_success=options.save_log_on_success,
+            sim_options=sim_options,
         )
         testpy_logger.info("Created Scylla cluster %s for test %s", cluster, test_name)
         try:
