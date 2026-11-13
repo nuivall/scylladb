@@ -11,6 +11,7 @@
 #include "raft/raft.hh"
 #include "utils/assert.hh"
 #include "utils/error_injection.hh"
+#include "utils/random_seed.hh"
 
 namespace raft {
 
@@ -246,7 +247,7 @@ void fsm::update_current_term(term_t current_term)
 }
 
 void fsm::reset_election_timeout() {
-    static thread_local std::default_random_engine re{std::random_device{}()};
+    static thread_local std::default_random_engine re{utils::random_seed()};
     static thread_local std::uniform_int_distribution<> dist;
     // Timeout within range of [1, conf size]
     _randomized_election_timeout = ELECTION_TIMEOUT + logical_clock::duration{dist(re,
@@ -289,7 +290,7 @@ void fsm::become_leader() {
         leader_state().lease_wait_mono_start = _config.leaseguard->clock.monotonic_now();
         // Spread clock-loss leadership transfers across groups; see
         // clock_stepdown_jitter.
-        static thread_local std::default_random_engine re{std::random_device{}()};
+        static thread_local std::default_random_engine re{utils::random_seed()};
         leader_state().clock_stepdown_jitter = mono_clock::duration{
                 std::uniform_int_distribution<mono_clock::rep>{
                         0, _config.leaseguard->delta.count()}(re)};

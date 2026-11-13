@@ -13,6 +13,7 @@
 #include "tracing/trace_state.hh"
 #include "tracing/trace_keyspace_helper.hh"
 #include "utils/UUID_gen.hh"
+#include "utils/random_seed.hh"
 
 namespace tracing {
 
@@ -31,7 +32,7 @@ tracing::tracing(sstring tracing_backend_helper_class_name)
         : _write_timer([this] { write_timer_callback(); })
         , _thread_name(seastar::format("shard {:d}", this_shard_id()))
         , _tracing_backend_helper_class_name(std::move(tracing_backend_helper_class_name))
-        , _gen(std::random_device()())
+        , _gen(utils::random_seed())
         , _slow_query_duration_threshold(default_slow_query_duraion_threshold)
         , _slow_query_record_ttl(default_slow_query_record_ttl) {
     namespace sm = seastar::metrics;

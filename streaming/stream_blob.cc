@@ -40,6 +40,7 @@
 #include <fmt/ranges.h>
 #include "replica/exceptions.hh"
 #include "locator/abstract_replication_strategy.hh"
+#include "utils/random_seed.hh"
 
 namespace streaming {
 
@@ -236,7 +237,8 @@ future<logstor_sink> make_logstor_sink(sharded<replica::database>& db, table_id 
 
 static void may_inject_error(const streaming::stream_blob_meta& meta, bool may_inject, const sstring& error) {
     if (may_inject) {
-        if (rand() % 500 == 0) {
+        static thread_local std::default_random_engine re{utils::random_seed()};
+        if (re() % 500 == 0) {
             auto msg = format("fstream[{}] Injected file stream error={} file={}",
                 meta.ops_id, error, meta.filename);
             blogger.warn("{}", msg);

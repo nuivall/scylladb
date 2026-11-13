@@ -103,6 +103,7 @@
 #include <flat_set>
 #include "service/topology_state_machine.hh"
 #include "replica/compaction_group.hh"
+#include "utils/random_seed.hh"
 
 using namespace std::chrono_literals;
 using namespace db;
@@ -4435,7 +4436,7 @@ void database::check_rack_list_everywhere(const bool enforce_rack_list) const {
 }
 
 utils::chunked_vector<uint64_t> compute_random_sorted_ints(uint64_t max_value, uint64_t n_values) {
-    static thread_local std::minstd_rand rng{std::random_device{}()};
+    static thread_local std::minstd_rand rng{utils::random_seed()};
     std::uniform_int_distribution<uint64_t> dist(0, max_value);
     utils::chunked_vector<uint64_t> chosen;
     chosen.reserve(n_values);

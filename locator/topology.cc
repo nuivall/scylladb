@@ -23,6 +23,7 @@
 #include "utils/assert.hh"
 #include "utils/stall_free.hh"
 #include "utils/to_string.hh"
+#include "utils/random_seed.hh"
 
 struct node_printer {
     const locator::node* v;
@@ -111,7 +112,7 @@ topology::topology(config cfg)
         : _shard(this_shard_id())
         , _cfg(cfg)
         , _sort_by_proximity(!cfg.disable_proximity_sorting)
-        , _random_engine(std::random_device{}())
+        , _random_engine(utils::random_seed())
 {
     tlogger.trace("topology[{}]: constructing using config: endpoint={} id={} dc={} rack={}", fmt::ptr(this),
             cfg.this_endpoint, cfg.this_host_id, cfg.local_dc_rack.dc, cfg.local_dc_rack.rack);

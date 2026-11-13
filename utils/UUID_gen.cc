@@ -18,6 +18,7 @@
 #include <atomic>
 #include <stdlib.h>
 #include "utils/hashers.hh"
+#include "utils/random_seed.hh"
 
 namespace utils {
 
@@ -43,13 +44,8 @@ static int64_t make_thread_local_node(int64_t node) {
 static int64_t make_random_node() {
     static int64_t random_node = [] {
         int64_t node = 0;
-        std::random_device rndgen;
         do {
-            auto i = rndgen();
-            node = i;
-            if (sizeof(i) < sizeof(node)) {
-                node = (node << 32) + rndgen();
-            }
+            node = utils::random_seed();
         } while (node == 0); // 0 may mean "node is uninitialized", so avoid it.
         return node;
     }();

@@ -21,6 +21,7 @@
 #include <seastar/core/align.hh>
 #include <lua.hpp>
 #include "seastarx.hh"
+#include "utils/random_seed.hh"
 
 // Lua 5.4 added an extra parameter to lua_resume
 
@@ -137,7 +138,7 @@ static void debug_hook(lua_State* l, lua_Debug* ar) {
 static lua_slice_state new_lua(const lua::runtime_config& cfg) {
     auto a_state = std::make_unique<alloc_state>(cfg.max_bytes, cfg.max_contiguous);
 #if LUA_VERSION_NUM >= 505
-    static thread_local std::default_random_engine rng{std::random_device{}()};
+    static thread_local std::default_random_engine rng{utils::random_seed()};
     auto seed = rng();
 #endif
     std::unique_ptr<lua_State, lua_closer> l{lua_newstate(lua_alloc, a_state.get() LUA_505_PLUS(, seed))};

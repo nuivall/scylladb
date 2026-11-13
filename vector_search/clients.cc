@@ -13,6 +13,7 @@
 #include <expected>
 #include <seastar/coroutine/as_future.hh>
 #include <seastar/core/lowres_clock.hh>
+#include "utils/random_seed.hh"
 
 using namespace seastar;
 
@@ -25,7 +26,7 @@ constexpr auto WAIT_FOR_CLIENT_TIMEOUT = std::chrono::seconds(5);
 /// The number of times to retry a request if all nodes fail with an unavailable error.
 constexpr auto REQUEST_RETRIES = 3;
 
-static thread_local auto random_engine = std::default_random_engine(std::random_device{}());
+static thread_local auto random_engine = std::default_random_engine(utils::random_seed());
 
 /// Wait for a condition variable to be signaled or timeout.
 auto wait_for_signal(condition_variable& cv, lowres_clock::time_point timeout) -> future<void> {

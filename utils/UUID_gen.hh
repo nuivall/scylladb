@@ -20,6 +20,7 @@
 #include "UUID.hh"
 #include "on_internal_error.hh"
 #include "db_clock.hh"
+#include "utils/random_seed.hh"
 
 namespace utils {
 
@@ -191,7 +192,7 @@ public:
      * by different calls will be unique even if when_in_micros is not.
      */
     static UUID get_random_time_UUID_from_micros(std::chrono::microseconds when_in_micros) {
-        static thread_local std::mt19937_64 rand_gen(std::random_device().operator()());
+        static thread_local std::mt19937_64 rand_gen(utils::random_seed());
         static thread_local std::uniform_int_distribution<int64_t> rand_dist(std::numeric_limits<int64_t>::min());
 
         auto lsb = rand_dist(rand_gen);

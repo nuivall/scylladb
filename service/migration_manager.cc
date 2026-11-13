@@ -50,6 +50,7 @@
 #include "cql3/functions/function_name.hh"
 #include "unimplemented.hh"
 #include "idl/migration_manager.dist.hh"
+#include "utils/random_seed.hh"
 
 namespace service {
 
@@ -1064,7 +1065,7 @@ future<group0_guard> migration_manager::start_group0_operation(std::optional<raf
     co_return co_await _group0_client.start_operation(op_as, timeout.value_or(raft_timeout{}));
 }
 
-static thread_local std::default_random_engine random_engine{std::random_device{}()};
+static thread_local std::default_random_engine random_engine{utils::random_seed()};
 
 future<> migration_manager::ensure_committed_by_group0() {
     SCYLLA_ASSERT(this_shard_id() == 0);

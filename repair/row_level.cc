@@ -74,6 +74,7 @@
 #include "utils/error_injection.hh"
 #include "locator/tablets.hh"
 #include "gms/feature_service.hh"
+#include "utils/random_seed.hh"
 
 using namespace std::chrono_literals;
 
@@ -276,7 +277,7 @@ static bool is_rpc_stream_supported(row_level_diff_detect_algorithm algo) {
 }
 
 static uint64_t get_random_seed() {
-    static thread_local std::default_random_engine random_engine{std::random_device{}()};
+    static thread_local std::default_random_engine random_engine{utils::random_seed()};
     static thread_local std::uniform_int_distribution<uint64_t> random_dist{};
     return random_dist(random_engine);
 }

@@ -18,6 +18,7 @@
 #include "utils/small_vector.hh"
 #include "utils/murmur_hash.hh"
 #include "db/rate_limiter.hh"
+#include "utils/random_seed.hh"
 
 // The rate limiter keeps a hashmap of counters differentiated by operation type
 // (e.g. read or write) and the partition token. On each operation,
@@ -223,7 +224,7 @@ void rate_limiter_base::register_metrics() {
 }
 
 rate_limiter_base::rate_limiter_base()
-        : _salt(std::random_device{}())
+        : _salt(utils::random_seed())
         , _entries(entry_count)
         , _time_window_history(op_count_bits - 1) {
     

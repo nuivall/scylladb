@@ -36,6 +36,7 @@
 #include "gms/gossip_address_map.hh"
 
 #include "gms/loaded_endpoint_state.hh"
+#include "utils/random_seed.hh"
 
 namespace service {
 struct topology_state_machine;
@@ -227,7 +228,7 @@ public:
     static constexpr generation_type::value_type MAX_GENERATION_DIFFERENCE = 86400 * 365;
 
 private:
-    mutable std::default_random_engine _random_engine{std::random_device{}()};
+    mutable std::default_random_engine _random_engine{utils::random_seed()};
 
     /**
      * subscribers for interest in EndpointState change

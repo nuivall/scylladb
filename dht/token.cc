@@ -16,6 +16,7 @@
 #include "dht/token.hh"
 #include "dht/token-sharding.hh"
 #include "utils/assert.hh"
+#include "utils/random_seed.hh"
 
 namespace dht {
 
@@ -42,7 +43,7 @@ token token::midpoint(const token& t1, const token& t2) {
 }
 
 token token::get_random_token() {
-    static thread_local std::default_random_engine re{std::random_device{}()};
+    static thread_local std::default_random_engine re{utils::random_seed()};
     // std::numeric_limits<int64_t>::min() value is reserved and shouldn't
     // be used for regular tokens.
     static thread_local std::uniform_int_distribution<int64_t> dist(

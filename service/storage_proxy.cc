@@ -101,6 +101,7 @@
 #include "tools/build_info.hh"
 #include "utils/labels.hh"
 #include "debug.hh"
+#include "utils/random_seed.hh"
 
 namespace bi = boost::intrusive;
 
@@ -1387,7 +1388,7 @@ cas_shard::cas_shard(const schema& s, dht::token token)
 }
 
 static uint32_t random_variable_for_rate_limit() {
-    static thread_local std::default_random_engine re{std::random_device{}()};
+    static thread_local std::default_random_engine re{utils::random_seed()};
     static thread_local std::uniform_int_distribution<uint32_t> dist(0, 0xFFFFFFFF);
     return dist(re);
 }
@@ -2273,7 +2274,7 @@ public:
 };
 
 static future<> sleep_approx_50ms() {
-    static thread_local std::default_random_engine re{std::random_device{}()};
+    static thread_local std::default_random_engine re{utils::random_seed()};
     static thread_local std::uniform_int_distribution<> dist(0, 100);
     return seastar::sleep(std::chrono::milliseconds(dist(re)));
 }
@@ -4207,7 +4208,7 @@ locator::host_id storage_proxy::find_leader_for_counter_update(const mutation& m
         sort_endpoints_by_proximity(erm, live_endpoints);
         return live_endpoints[0];
     } else {
-        static thread_local std::default_random_engine re{std::random_device{}()};
+        static thread_local std::default_random_engine re{utils::random_seed()};
         std::uniform_int_distribution<> dist(0, local_endpoints.size() - 1);
         return local_endpoints[dist(re)];
     }
@@ -4529,7 +4530,7 @@ static host_id_vector_replica_set endpoint_filter(
 
     std::vector<sstring> racks = validated | std::views::keys| std::ranges::to<std::vector<sstring>>();
 
-    static thread_local std::default_random_engine rnd_engine{std::random_device{}()};
+    static thread_local std::default_random_engine rnd_engine{utils::random_seed()};
 
     if (validated.size() > 2) {
         std::shuffle(racks.begin(), racks.end(), rnd_engine);

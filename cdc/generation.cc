@@ -35,6 +35,7 @@
 #include "gms/feature_service.hh"
 #include "service/migration_listener.hh"
 #include "service/raft/group0_state_machine.hh"
+#include "utils/random_seed.hh"
 
 extern logging::logger cdc_log;
 
@@ -86,7 +87,7 @@ static constexpr auto stream_id_random_shift = stream_id_index_shift + stream_id
 stream_id::stream_id(dht::token token, size_t vnode_index)
     : _value(bytes::initialized_later(), 2 * sizeof(int64_t))
 {
-    static thread_local std::mt19937_64 rand_gen(std::random_device{}());
+    static thread_local std::mt19937_64 rand_gen(utils::random_seed());
     static thread_local std::uniform_int_distribution<uint64_t> rand_dist;
 
     auto rand = rand_dist(rand_gen);

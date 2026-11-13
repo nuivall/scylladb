@@ -32,6 +32,7 @@
 #include "db/system_keyspace.hh"
 #include "utils/error_injection.hh"
 #include "service/raft/raft_group_registry.hh"
+#include "utils/random_seed.hh"
 
 namespace auth {
 
@@ -41,7 +42,7 @@ constexpr std::string_view password_authenticator_name("org.apache.cassandra.aut
 static constexpr std::string_view SALTED_HASH = "salted_hash";
 static logging::logger plogger("password_authenticator");
 
-static thread_local auto rng_for_salt = std::default_random_engine(std::random_device{}());
+static thread_local auto rng_for_salt = std::default_random_engine(utils::random_seed());
 
 password_authenticator::~password_authenticator() {
 }

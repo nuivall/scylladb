@@ -16,12 +16,13 @@
 #include <seastar/core/format.hh>
 #include <seastar/core/sstring.hh>
 #include "marshal_exception.hh"
+#include "utils/random_seed.hh"
 
 namespace utils {
 
 UUID
 make_random_uuid() noexcept {
-    static thread_local std::mt19937_64 engine(std::random_device().operator()());
+    static thread_local std::mt19937_64 engine(utils::random_seed());
     static thread_local std::uniform_int_distribution<uint64_t> dist;
     uint64_t msb, lsb;
     msb = dist(engine);

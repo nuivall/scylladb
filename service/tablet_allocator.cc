@@ -48,6 +48,7 @@
 #include <fmt/format.h>
 #include <fmt/chrono.h>
 #include "service/topology_state_machine.hh"
+#include "utils/random_seed.hh"
 
 using namespace locator;
 using namespace replica;
@@ -3122,7 +3123,7 @@ public:
     }
 
     size_t rand_int() const {
-        static thread_local std::default_random_engine re{std::random_device{}()};
+        static thread_local std::default_random_engine re{utils::random_seed()};
         static thread_local std::uniform_int_distribution<size_t> dist;
         return dist(re);
     }

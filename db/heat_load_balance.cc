@@ -11,6 +11,7 @@
 #include <ranges>
 #include <fmt/ranges.h>
 #include "heat_load_balance.hh"
+#include "utils/random_seed.hh"
 
 logging::logger hr_logger("heat_load_balance");
 
@@ -18,7 +19,7 @@ logging::logger hr_logger("heat_load_balance");
 // We use per-thread state for thread safety.  We seed the generator once with
 // a real random value, if available. The generator is splitmix64: 8 bytes of
 // state, integer-only.
-static thread_local uint64_t rand_state = std::random_device{}();
+static thread_local uint64_t rand_state = utils::random_seed();
 float
 rand_float() {
     // Scale the top 24 random bits into [0,1). We avoid

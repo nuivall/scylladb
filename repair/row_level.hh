@@ -25,6 +25,7 @@
 #include "locator/tablet_metadata_guard.hh"
 #include "utils/chunked_vector.hh"
 #include "utils/disk_space_monitor.hh"
+#include "utils/random_seed.hh"
 
 using namespace seastar;
 
@@ -168,7 +169,7 @@ private:
 
     future<> _load_history_done = make_ready_future<>();
 
-    mutable std::default_random_engine _random_engine{std::random_device{}()};
+    mutable std::default_random_engine _random_engine{utils::random_seed()};
 
     future<> init_ms_handlers();
     future<> uninit_ms_handlers();

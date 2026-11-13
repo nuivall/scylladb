@@ -56,6 +56,7 @@
 #include "utils/error_injection.hh"
 
 #include "ttl.hh"
+#include "utils/random_seed.hh"
 
 static logging::logger tlogger("alternator_ttl");
 
@@ -317,7 +318,7 @@ static future<> expire_item(service::storage_proxy& proxy,
 }
 
 static size_t random_offset(size_t min, size_t max) {
-    static thread_local std::default_random_engine re{std::random_device{}()};
+    static thread_local std::default_random_engine re{utils::random_seed()};
     std::uniform_int_distribution<size_t> dist(min, max);
     return dist(re);
 }

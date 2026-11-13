@@ -24,6 +24,7 @@
 #include "cql3/statements/cluster_config_props.hh"
 #include <random>
 #include "locator/tablets.hh"
+#include "utils/random_seed.hh"
 
 namespace cql3 {
 
@@ -112,7 +113,7 @@ expand_to_racks(const locator::token_metadata& tm,
 
     // If the replication factor is less than the number of racks, pick rf racks at random.
     if (data.count() < dc_racks.size()) {
-        static thread_local auto gen = std::default_random_engine(std::random_device{}());
+        static thread_local auto gen = std::default_random_engine(utils::random_seed());
         std::ranges::shuffle(dc_racks, gen);
         dc_racks.resize(data.count());
     }
