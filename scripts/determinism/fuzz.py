@@ -11,27 +11,29 @@ time with a different stream of decisions (task order, preemption, I/O and
 message delivery, timer jitter, fault injection; see
 docs/dev/deterministic-runtime.md), in the style of AFL:
 
-* the corpus holds decision sources -- a seed, optionally with a recorded
-  tape -- that reached new behaviour;
-* a new input is a fresh seed, or a corpus tape with some decisions
-  changed (replay follows the tape until the run diverges from it, then
-  continues from the seed) or cut short;
-* behaviour is LLVM coverage (counters that became non-zero), when the
-  binary is built with -fprofile-instr-generate; otherwise the distinct
-  values of --signal, a regular expression on the output;
+* every run is described by a repro file (seed, chaos level, build, and
+  optionally overrides of single decisions), and writes the repro file of
+  what it did, with the decision hash each shard ended with;
+* a new input is a fresh seed at a random chaos level, or a corpus entry
+  with a few decisions overridden (positions picked from its decision
+  log);
+* behaviour is LLVM coverage (counters that became non-zero, bucketed),
+  when the binary is built with -fprofile-instr-generate; otherwise the
+  distinct values of --signal, a regular expression on the output;
 * a run that exits with a non-zero status, or prints a line matching
-  --failure, is saved with its tapes and a command line that replays it.
-
-Since runs are deterministic, every saved failure reproduces.
+  --failure, is saved with its repro file and a replay.sh that runs the
+  same command with --sim-repro, which reproduces the run exactly (and
+  fails loudly if it does not).
 
 Example:
 
     scripts/determinism/fuzz.py --workdir /tmp/fz --runs 200 -- \\
-        build/dev/test/raft/randomized_nemesis_test --run_test=basic_generator_test -- \\
+        build/release/test/raft/randomized_nemesis_test --run_test=basic_generator_test -- \\
         --smp 1 -m 1G --overprovisioned --random-seed 42
 """
 
 import argparse
+import collections
 import os
 import pathlib
 import random
@@ -44,26 +46,29 @@ import sys
 import time
 
 RECORD = struct.Struct("<BQ")  # stream, value -- see seastar/src/core/sim.cc
+STREAMS = ["tasks", "preempt", "smp", "io", "timers", "fault", "user", "schedule"]
+CHAOS_LEVELS = [0, 0.1, 0.25, 0.5, 0.75, 1]
 
 
-def read_tape(path):
+def read_log(path):
+    """Decisions of one shard, as (stream name, index within the stream)."""
     data = pathlib.Path(path).read_bytes()
-    return [RECORD.unpack_from(data, i) for i in range(0, len(data) - RECORD.size + 1, RECORD.size)]
+    counts = collections.Counter()
+    out = []
+    for i in range(0, len(data) - RECORD.size + 1, RECORD.size):
+        s, _ = RECORD.unpack_from(data, i)
+        out.append((STREAMS[s], counts[s]))
+        counts[s] += 1
+    return out
 
 
-def write_tape(path, records):
-    with open(path, "wb") as f:
-        for r in records:
-            f.write(RECORD.pack(*r))
-
-
-def tape_files(prefix):
+def log_files(prefix):
     p = pathlib.Path(prefix)
-    return sorted(p.parent.glob(p.name + ".*"))
+    return sorted(p.parent.glob(p.name + ".*"), key=lambda f: int(f.suffix[1:]))
 
 
 class Coverage:
-    """Set of LLVM coverage counters seen non-zero, as (function, index)."""
+    """Set of LLVM coverage counters seen non-zero, bucketed by count."""
 
     def __init__(self, llvm_profdata):
         self.llvm_profdata = llvm_profdata
@@ -94,47 +99,38 @@ class Coverage:
         return features
 
 
-def run_once(cmd, workdir, seed, tape_in, tape_out, timeout):
-    cwd = workdir / "cwd"
-    if cwd.exists():
-        shutil.rmtree(cwd)
-    cwd.mkdir(parents=True)
-    cov = workdir / "cov"
-    if cov.exists():
-        shutil.rmtree(cov)
-    cov.mkdir()
-    env = dict(os.environ, LLVM_PROFILE_FILE=str(cov / "%p-%m.profraw"))
-    args = cmd + ["--sim-mode", "deterministic", "--sim-seed", str(seed), "--sim-tape-out", str(tape_out)]
-    if tape_in:
-        args += ["--sim-tape-in", str(tape_in)]
+def run_once(cmd, workdir, sim_args, timeout):
+    for d in ("cwd", "cov"):
+        if (workdir / d).exists():
+            shutil.rmtree(workdir / d)
+        (workdir / d).mkdir(parents=True)
+    for f in log_files(workdir / "log"):
+        f.unlink()
+    repro_out = workdir / "repro.out"
+    repro_out.unlink(missing_ok=True)
+    env = dict(os.environ, LLVM_PROFILE_FILE=str(workdir / "cov" / "%p-%m.profraw"))
+    args = cmd + sim_args + ["--sim-repro-out", str(repro_out), "--sim-decision-log", str(workdir / "log")]
     start = time.monotonic()
     try:
-        proc = subprocess.run(["setarch", "-R"] + args, cwd=cwd, env=env, capture_output=True, timeout=timeout)
+        proc = subprocess.run(args, cwd=workdir / "cwd", env=env, capture_output=True, timeout=timeout)
         rc, out = proc.returncode, proc.stdout + proc.stderr
     except subprocess.TimeoutExpired as e:
         rc, out = "timeout", (e.stdout or b"") + (e.stderr or b"")
-    return rc, out, time.monotonic() - start, args
+    return rc, out, time.monotonic() - start
 
 
-def mutate(records, rng):
-    """Changes a few decisions of one shard's tape, or cuts it short."""
-    if not records:
-        return records
-    records = list(records)
-    op = rng.random()
-    if op < 0.2:
-        # Keep a prefix: the rest of the run comes from the seed.
-        return records[:rng.randrange(len(records))]
+def mutate(repro_text, logs, rng):
+    """Adds overrides of a few decisions to a repro file."""
+    lines = [line for line in repro_text.splitlines() if not line.startswith("expect ")]
+    shards = [s for s, decisions in enumerate(logs) if decisions]
+    if not shards:
+        return "\n".join(lines) + "\n"
+    shard = rng.choice(shards)
+    decisions = logs[shard]
     for _ in range(rng.choice([1, 1, 2, 4, 16])):
-        i = rng.randrange(len(records))
-        stream, value = records[i]
-        if rng.random() < 0.5:
-            value = rng.getrandbits(64)
-        else:
-            # Small changes in the high bits move decide() results a little.
-            value ^= 1 << rng.randrange(48, 64)
-        records[i] = (stream, value)
-    return records
+        stream, index = rng.choice(decisions)
+        lines.append(f"override {shard} {stream} {index} {rng.getrandbits(64):016x}")
+    return "\n".join(lines) + "\n"
 
 
 def main():
@@ -144,6 +140,8 @@ def main():
     parser.add_argument("--time", type=float, default=0, help="stop after this many seconds (default: no limit)")
     parser.add_argument("--timeout", type=float, default=300, help="per-run timeout in seconds; a timeout is a failure")
     parser.add_argument("--rng-seed", type=int, default=None, help="seed of the fuzzer itself")
+    parser.add_argument("--chaos", type=float, action="append",
+                        help="chaos level(s) to pick from for fresh seeds (default: several from 0 to 1)")
     parser.add_argument("--signal", help="regular expression; without coverage, a run is interesting if the"
                                          " text it matches was not seen before")
     parser.add_argument("--failure", help="regular expression; a matching output line is a failure")
@@ -154,8 +152,10 @@ def main():
     cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
     if not cmd:
         parser.error("no command given")
+    cmd[0] = os.path.realpath(shutil.which(cmd[0]) or cmd[0])
     rng = random.Random(args.rng_seed)
-    workdir = pathlib.Path(args.workdir)
+    chaos_levels = args.chaos or CHAOS_LEVELS
+    workdir = pathlib.Path(args.workdir).resolve()
     (workdir / "corpus").mkdir(parents=True, exist_ok=True)
     (workdir / "failures").mkdir(exist_ok=True)
     coverage = Coverage(args.llvm_profdata)
@@ -163,35 +163,24 @@ def main():
     failure = re.compile(args.failure.encode()) if args.failure else None
 
     seen = set()
-    corpus = []  # (seed, tape prefix)
+    corpus = []  # (repro text, decision logs)
     failures = 0
     start = time.monotonic()
+    n = -1
     for n in range(args.runs):
         if args.time and time.monotonic() - start > args.time:
             break
-        seed = rng.getrandbits(32)
-        tape_in = None
-        origin = "seed"
         if corpus and rng.random() < 0.7:
-            base_seed, base_tape = rng.choice(corpus)
-            tape_in = workdir / "in" / "tape"
-            (workdir / "in").mkdir(exist_ok=True)
-            for f in tape_files(workdir / "in" / "tape"):
-                f.unlink()
-            files = tape_files(base_tape)
-            victim = rng.randrange(len(files)) if files else None
-            for k, f in enumerate(files):
-                records = read_tape(f)
-                if k == victim:
-                    records = mutate(records, rng)
-                write_tape(f"{tape_in}{f.suffix}", records)
-            seed = base_seed if rng.random() < 0.5 else seed
-            origin = f"mutation of {base_tape.parent.name}"
-        tape_out = workdir / "out" / "tape"
-        (workdir / "out").mkdir(exist_ok=True)
-        for f in tape_files(tape_out):
-            f.unlink()
-        rc, out, elapsed, _ = run_once(cmd, workdir, seed, tape_in, tape_out, args.timeout)
+            base, logs, base_name = rng.choice(corpus)
+            repro_in = workdir / "repro.in"
+            repro_in.write_text(mutate(base, logs, rng))
+            sim_args = ["--sim-repro", str(repro_in)]
+            origin = f"mutation of {base_name}"
+        else:
+            seed, chaos = rng.getrandbits(32), rng.choice(chaos_levels)
+            sim_args = ["--sim-mode", "deterministic", "--sim-seed", str(seed), "--sim-chaos", str(chaos)]
+            origin = f"seed {seed} chaos {chaos}"
+        rc, out, elapsed = run_once(cmd, workdir, sim_args, args.timeout)
 
         failed = rc != 0 or (failure is not None and failure.search(out))
         features = coverage.features(workdir / "cov")
@@ -199,31 +188,32 @@ def main():
             features = {m.group(0) for m in signal.finditer(out)}
         new = (features or set()) - seen
         seen |= features or set()
+        repro_out = workdir / "repro.out"
 
         def save(dest):
             dest.mkdir(parents=True, exist_ok=True)
-            for f in tape_files(tape_out):
-                shutil.copy(f, dest / f.name)
+            if repro_out.exists():
+                shutil.copy(repro_out, dest / "repro")
             (dest / "output.txt").write_bytes(out)
-            # The recorded tape holds every decision the run took, so it
-            # replays the run on its own.
-            replay = cmd + ["--sim-mode", "deterministic", "--sim-seed", str(seed)]
             (dest / "replay.sh").write_text(
-                f"#!/bin/sh\n# exit status {rc}, {origin}\ncd \"$(mktemp -d)\" && exec setarch -R "
-                + " ".join(shlex.quote(a) for a in replay)
-                + f" --sim-tape-in {shlex.quote(str(dest / 'tape'))}\n")
+                f"#!/bin/sh\n# {origin}, exit status {rc}\n"
+                f"cd \"$(mktemp -d)\" && exec {' '.join(shlex.quote(a) for a in cmd)}"
+                f" --sim-repro {shlex.quote(str(dest / 'repro'))} \"$@\"\n")
             (dest / "replay.sh").chmod(0o755)
             return dest
 
         if failed:
             failures += 1
             dest = save(workdir / "failures" / f"{n:06d}")
-            print(f"[{n}] FAILURE (exit {rc}, {origin}, {elapsed:.1f}s): {dest / 'replay.sh'}", flush=True)
+            checked = repro_out.exists() and "\nexpect " in repro_out.read_text()
+            note = "" if checked else " (the run did not exit cleanly, so replay cannot check its final hashes)"
+            print(f"[{n}] FAILURE (exit {rc}, {origin}, {elapsed:.1f}s): {dest / 'replay.sh'}{note}", flush=True)
             if args.stop_on_failure:
                 break
-        elif new:
+        elif new and repro_out.exists():
             dest = save(workdir / "corpus" / f"{n:06d}")
-            corpus.append((seed, dest / "tape"))
+            logs = [read_log(f) for f in log_files(workdir / "log")]
+            corpus.append((repro_out.read_text(), logs, dest.name))
             print(f"[{n}] new behaviour (+{len(new)}, total {len(seen)}, corpus {len(corpus)}, {origin},"
                   f" {elapsed:.1f}s)", flush=True)
     print(f"done: {n + 1} runs, {len(corpus)} in corpus, {len(seen)} features, {failures} failures"

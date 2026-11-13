@@ -291,6 +291,8 @@ def main():
     parser.add_argument("--pt-all-code", action="store_true",
                         help="trace all user code, not only the executable's own (the dynamic loader and"
                              " libc differ between runs because of the environment and the pid)")
+    parser.add_argument("--keep-aslr", action="store_true",
+                        help="do not disable address space layout randomization (the pt oracle needs it off)")
     parser.add_argument("--allow-failure", action="store_true",
                         help="compare runs even if the command exits with a non-zero status")
     parser.add_argument("cmd", nargs=argparse.REMAINDER, help="command to run, after --")
@@ -317,7 +319,7 @@ def main():
         (cur / "cov").mkdir(parents=True)
         (cur / "cwd").mkdir()
         env = dict(os.environ)
-        wrapper = ["setarch", "-R"]
+        wrapper = [] if args.keep_aslr else ["setarch", "-R"]
         if "coverage" in oracles:
             env["LLVM_PROFILE_FILE"] = str(cur / "cov" / "default.profraw")
         if "pt" in oracles:
