@@ -46,7 +46,7 @@ import sys
 import time
 
 RECORD = struct.Struct("<BQ")  # stream, value -- see seastar/src/core/sim.cc
-STREAMS = ["tasks", "preempt", "smp", "io", "timers", "fault", "user", "schedule"]
+STREAMS = ["tasks", "preempt", "smp", "io", "timers", "fault", "user", "schedule", "net"]
 CHAOS_LEVELS = [0, 0.1, 0.25, 0.5, 0.75, 1]
 
 
