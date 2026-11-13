@@ -46,7 +46,7 @@ import sys
 import time
 
 RECORD = struct.Struct("<BQ")  # stream, value -- see seastar/src/core/sim.cc
-STREAMS = ["tasks", "preempt", "smp", "io", "timers", "fault", "user", "schedule", "net"]
+STREAMS = ["tasks", "preempt", "smp", "io", "timers", "fault", "user", "schedule", "net", "nemesis"]
 CHAOS_LEVELS = [0, 0.1, 0.25, 0.5, 0.75, 1]
 
 
@@ -108,7 +108,9 @@ def run_once(cmd, workdir, sim_args, timeout):
         f.unlink()
     repro_out = workdir / "repro.out"
     repro_out.unlink(missing_ok=True)
-    env = dict(os.environ, LLVM_PROFILE_FILE=str(workdir / "cov" / "%p-%m.profraw"))
+    # SEASTAR_SIM_CLOCK: virtual time from the first clock read (see
+    # seastar/src/core/sim.cc).
+    env = dict(os.environ, LLVM_PROFILE_FILE=str(workdir / "cov" / "%p-%m.profraw"), SEASTAR_SIM_CLOCK="1")
     args = cmd + sim_args + ["--sim-repro-out", str(repro_out), "--sim-decision-log", str(workdir / "log")]
     start = time.monotonic()
     try:
@@ -197,7 +199,7 @@ def main():
             (dest / "output.txt").write_bytes(out)
             (dest / "replay.sh").write_text(
                 f"#!/bin/sh\n# {origin}, exit status {rc}\n"
-                f"cd \"$(mktemp -d)\" && exec {' '.join(shlex.quote(a) for a in cmd)}"
+                f"cd \"$(mktemp -d)\" && SEASTAR_SIM_CLOCK=1 exec {' '.join(shlex.quote(a) for a in cmd)}"
                 f" --sim-repro {shlex.quote(str(dest / 'repro'))} \"$@\"\n")
             (dest / "replay.sh").chmod(0o755)
             return dest

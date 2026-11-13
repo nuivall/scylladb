@@ -819,7 +819,8 @@ std::function<int(int, char**)> perf_cql_raw(std::function<int(int, char**)> scy
             ("remote-host", bpo::value<std::string>()->default_value(""), "remote host to connect to, leave empty to run in-process server")
             ("connection-per-request", bpo::value<bool>()->default_value(false), "create a fresh connection for every request")
             ("use-prepared", bpo::value<bool>()->default_value(true), "use prepared statements")
-            ("json-result", bpo::value<std::string>()->default_value(""), "file to write json results to");
+            ("json-result", bpo::value<std::string>()->default_value(""), "file to write json results to")
+            ("startup-delay", bpo::value<unsigned>()->default_value(0), "with --remote-host, seconds to wait before connecting (e.g. for the cluster to boot in a simulation)");
         bpo::variables_map vm;
         bpo::store(bpo::command_line_parser(ac,av).options(opts_desc).allow_unregistered().run(), vm);
 
@@ -838,6 +839,7 @@ std::function<int(int, char**)> perf_cql_raw(std::function<int(int, char**)> scy
         c.connection_per_request = vm["connection-per-request"].as<bool>();
         c.use_prepared = vm["use-prepared"].as<bool>();
         c.json_result_file = vm["json-result"].as<std::string>();
+        auto startup_delay = std::chrono::seconds(vm["startup-delay"].as<unsigned>());
 
         if (!c.username.empty() && c.password.empty()) {
             std::cerr << "--username specified without --password" << std::endl;
@@ -861,9 +863,14 @@ std::function<int(int, char**)> perf_cql_raw(std::function<int(int, char**)> scy
             // if remote-host provided (non-empty) we run standalone
             c.port = 9042; // TODO: make configurable
             app_template app;
-            return app.run(ac, av, [c = std::move(c)] () -> future<> {
-                return run_standalone([c = std::move(c)] (sharded<abort_source>* as) {
-                    workload_main(c, as);
+            return app.run(ac, av, [c = std::move(c), startup_delay] () -> future<> {
+                // Copied into the coroutine frame: the lambda may not outlive
+                // its first suspension.
+                auto cfg = c;
+                auto delay = startup_delay;
+                co_await seastar::sleep(delay);
+                co_await run_standalone([cfg = std::move(cfg)] (sharded<abort_source>* as) {
+                    workload_main(cfg, as);
                 });
             });
         }

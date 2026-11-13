@@ -56,7 +56,9 @@ def start_nodes(run_dir, nodes, sim_args_for):
             "--sim-cluster", str(shared), "--sim-node", str(i), "--sim-nodes", str(len(nodes)),
             "--network-stack", "sim"]
         log = open(node_dir / "output.txt", "wb")
-        procs.append((subprocess.Popen(argv, cwd=node_dir, stdout=log, stderr=subprocess.STDOUT,
+        # Virtual time from the first clock read (see seastar/src/core/sim.cc).
+        env = dict(os.environ, SEASTAR_SIM_CLOCK="1")
+        procs.append((subprocess.Popen(argv, cwd=node_dir, stdout=log, stderr=subprocess.STDOUT, env=env,
                                        start_new_session=True), log, argv))
     return procs
 

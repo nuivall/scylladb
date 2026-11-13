@@ -28,10 +28,13 @@ import subprocess
 import sys
 
 
-def run(argv, cwd, timeout):
+def run(argv, cwd, timeout, sim=False):
     cwd.mkdir(parents=True, exist_ok=True)
+    # SEASTAR_SIM_CLOCK: virtual time from the first clock read (see
+    # seastar/src/core/sim.cc).
+    env = dict(os.environ, SEASTAR_SIM_CLOCK="1") if sim else None
     try:
-        p = subprocess.run(argv, cwd=cwd, capture_output=True, timeout=timeout)
+        p = subprocess.run(argv, cwd=cwd, capture_output=True, timeout=timeout, env=env)
         return p.returncode, p.stdout + p.stderr
     except subprocess.TimeoutExpired as e:
         return "hang", (e.stdout or b"") + (e.stderr or b"")
@@ -75,12 +78,12 @@ def main():
         argv = [exe] + common + ["--sim-mode", "deterministic", "--sim-seed", str(seed), "--sim-chaos", str(chaos),
                                  "--sim-repro-out", str(d / "repro")]
         d.mkdir(parents=True, exist_ok=True)
-        rc, out = run(argv, d / "cwd", args.timeout)
+        rc, out = run(argv, d / "cwd", args.timeout, sim=True)
         if rc == 0:
             shutil.rmtree(d)
             return name, chaos, seed, rc
         (d / "output.txt").write_bytes(out)
-        (d / "replay.sh").write_text(f"#!/bin/sh\ncd \"$(mktemp -d)\" && exec {shlex.quote(exe)} "
+        (d / "replay.sh").write_text(f"#!/bin/sh\ncd \"$(mktemp -d)\" && SEASTAR_SIM_CLOCK=1 exec {shlex.quote(exe)} "
                                      + " ".join(shlex.quote(a) for a in common)
                                      + f" --sim-repro {shlex.quote(str(d / 'repro'))} \"$@\"\n")
         (d / "replay.sh").chmod(0o755)

@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+#
+# Copyright (C) 2026-present ScyllaDB
+#
+# SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
+#
+"""Run a Scylla cluster and a CQL workload in one deterministic simulation.
+
+Generates a data directory and scylla.yaml for each node and runs the
+nodes, plus a `scylla perf-cql-raw` client node, under conductor.py: every
+node runs in --sim-mode deterministic on the shared virtual clock and the
+"sim" network stack, so the whole run is reproducible from one seed
+(replay it with `conductor.py --replay <run dir>`).
+
+Example:
+
+    scripts/determinism/scylla_cluster.py --scylla build/release/scylla \\
+        --nodes 3 --seed 1 --run-dir /tmp/sc
+"""
+
+import argparse
+import os
+import pathlib
+import subprocess
+import sys
+
+import yaml
+
+HERE = pathlib.Path(__file__).resolve().parent
+
+
+def node_config(i, seeds, workdir):
+    addr = f"127.0.0.{i + 1}"
+    return {
+        "cluster_name": "sim",
+        "listen_address": addr,
+        "rpc_address": addr,
+        "api_address": addr,
+        "prometheus_address": addr,
+        "seed_provider": [{
+            "class_name": "org.apache.cassandra.locator.SimpleSeedProvider",
+            "parameters": [{"seeds": ",".join(seeds)}],
+        }],
+        "developer_mode": True,
+        "skip_wait_for_gossip_to_settle": 0,
+        "ring_delay_ms": 0,
+        "num_tokens": 16,
+        "flush_schema_tables_after_modification": False,
+        "auto_snapshot": False,
+        "authenticator": "AllowAllAuthenticator",
+        "authorizer": "AllowAllAuthorizer",
+        "workdir": str(workdir),
+        # A unix socket path in a deep run directory exceeds the length limit.
+        "maintenance_socket": "ignore",
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--scylla", required=True, help="scylla binary")
+    parser.add_argument("--nodes", type=int, default=3)
+    parser.add_argument("--smp", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--chaos", type=float, default=0.5)
+    parser.add_argument("--run-dir", required=True)
+    parser.add_argument("--timeout", type=float, default=3600)
+    parser.add_argument("--client-delay", type=int, default=60,
+                        help="virtual seconds the client waits for the cluster to boot")
+    parser.add_argument("--client-args", default="--workload write --partitions 1000 --operations-per-shard 2000"
+                        " --connections-per-shard 2 --concurrency-per-shard 4 --use-prepared 1",
+                        help="arguments of scylla perf-cql-raw (default: %(default)s)")
+    parser.add_argument("--no-client", action="store_true", help="only boot the cluster")
+    parser.add_argument("--node-args", default="", help="extra arguments for every scylla node")
+    args = parser.parse_args()
+
+    scylla = os.path.realpath(args.scylla)
+    run_dir = pathlib.Path(args.run_dir).resolve()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    seeds = ["127.0.0.1"]
+    # As test.py runs nodes (test/pylib/scylla_server.py SCYLLA_CMDLINE_OPTIONS).
+    common = f"--smp {args.smp} -m 1G --overprovisioned --unsafe-bypass-fsync 1 --kernel-page-cache 1" \
+             f" --max-networking-io-control-blocks 1000 --developer-mode 1 --commitlog-use-o-dsync 0" \
+             f" --abort-on-lsa-bad-alloc 1 --abort-on-seastar-bad-alloc --abort-on-internal-error 1" \
+             f" --abort-on-ebadf 1 --collectd 0 --max-task-backlog 1000"
+    nodes = []
+    for i in range(args.nodes):
+        workdir = run_dir / f"node-{i}" / "data"
+        workdir.mkdir(parents=True, exist_ok=True)
+        conf = run_dir / f"node-{i}" / "scylla.yaml"
+        conf.write_text(yaml.safe_dump(node_config(i, seeds, workdir)))
+        nodes.append(f"{scylla} --options-file {conf} {common} {args.node_args}")
+    if not args.no_client:
+        nodes.append(f"{scylla} perf-cql-raw --remote-host 127.0.0.1 --startup-delay {args.client_delay}"
+                     f" {args.client_args} --smp {args.smp} -m 512M --overprovisioned")
+    cmd = [sys.executable, str(HERE / "conductor.py"), "--run-dir", str(run_dir), "--chaos", str(args.chaos),
+           "--timeout", str(args.timeout)]
+    if args.seed is not None:
+        cmd += ["--seed", str(args.seed)]
+    for n in nodes:
+        cmd += ["--node", n]
+    return subprocess.run(cmd).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())
