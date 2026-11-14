@@ -99,9 +99,12 @@ class Cluster:
                                          start_new_session=True)
 
     def wait(self, timeout):
+        """Returns the exit codes, the number of restarts, and the node whose
+        failure ended the run (None if none failed)."""
         deadline = time.monotonic() + timeout
         codes = [None] * len(self.procs)
         restarts = 0
+        failed = None
         while any(c is None for c in codes):
             for i, p in enumerate(self.procs):
                 if codes[i] is not None:
@@ -118,8 +121,9 @@ class Cluster:
                         self.kill()
                 elif rc is not None:
                     codes[i] = rc
-                    if rc != 0:
+                    if rc != 0 and failed is None:
                         # One node failed: the others would wait for it forever.
+                        failed = i
                         self.kill()
             if time.monotonic() > deadline:
                 for i, p in enumerate(self.procs):
@@ -132,7 +136,7 @@ class Cluster:
             p.wait()
         for log in self.logs:
             log.close()
-        return codes, restarts
+        return codes, restarts, failed
 
     def kill(self):
         for q in self.procs:
@@ -177,18 +181,41 @@ def replay(args):
 
         cluster = Cluster(run_dir, manifest["nodes"], write_input, manifest.get("nemesis", {}),
                           manifest.get("ends_cluster"))
-        codes, restarts = cluster.wait(args.timeout)
+        codes, restarts, failed = cluster.wait(args.timeout)
     finally:
         if run_dir.exists():
             run_dir.rename(out)
         orig.rename(run_dir)
-    ok = all(c == 0 for c in codes) and restarts == manifest.get("restarts", 0)
-    if restarts != manifest.get("restarts", 0):
-        print(f"{restarts} restarts, the original run had {manifest.get('restarts', 0)}")
     for i, c in enumerate(codes):
         print(f"node {i}: exit {c}, output {out / f'node-{i}' / 'output.txt'}")
+    orig_failed = manifest.get("failed")
+    if orig_failed is None:
+        # Every node checked its decision hashes against the recorded ones.
+        ok = all(c == 0 for c in codes) and restarts == manifest.get("restarts", 0)
+        if restarts != manifest.get("restarts", 0):
+            print(f"{restarts} restarts, the original run had {manifest.get('restarts', 0)}")
+    else:
+        # The run failed: the same node must fail the same way, with the same
+        # output (the others were killed at a real time, so they are not
+        # compared).
+        ok = (failed == orig_failed and codes[failed] == manifest["exit"][failed]
+              and comparable_output(orig / f"node-{failed}" / "output.txt")
+              == comparable_output(out / f"node-{failed}" / "output.txt"))
+        print(f"the original run failed on node {orig_failed} (exit {manifest['exit'][orig_failed]});"
+              f" the replay {'failed the same way' if ok else 'did not'}")
     print("REPRODUCED" if ok else "FAILED")
     return 0 if ok else 1
+
+
+def comparable_output(path):
+    """A node's output without what legitimately differs between a run and
+    its replay: the pid, and backtrace addresses (ASLR)."""
+    keep = []
+    for line in path.read_text(errors="replace").splitlines():
+        if line.startswith("pid: ") or "Backtrace:" in line or line.lstrip().startswith("0x"):
+            continue
+        keep.append(line)
+    return keep
 
 
 def main():
@@ -232,13 +259,13 @@ def main():
 
     print(f"cluster seed {seed}, chaos {args.chaos}, {len(nodes)} nodes, run dir {run_dir}")
     cluster = Cluster(run_dir, nodes, write_input, nemesis, args.ends_cluster)
-    codes, restarts = cluster.wait(args.timeout)
+    codes, restarts, failed = cluster.wait(args.timeout)
     ok = all(c == 0 for c in codes)
     if restarts:
         print(f"{restarts} node restarts after crashes")
     for i, c in enumerate(codes):
         print(f"node {i}: exit {c}, output {run_dir / f'node-{i}' / 'output.txt'}")
-    manifest.update({"exit": codes, "restarts": restarts})
+    manifest.update({"exit": codes, "restarts": restarts, "failed": failed})
     (run_dir / "cluster.json").write_text(json.dumps(manifest, indent=2))
     print("OK" if ok else "FAILED", f"(replay with: {sys.argv[0]} --replay {run_dir})")
     return 0 if ok else 1

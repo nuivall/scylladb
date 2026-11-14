@@ -12,6 +12,7 @@
 #include <seastar/core/app-template.hh>
 #include <seastar/core/abort_source.hh>
 #include <seastar/core/sharded.hh>
+#include <seastar/core/sim.hh>
 #include <seastar/core/shared_ptr.hh>
 #include <seastar/core/signal.hh>
 #include <seastar/core/thread.hh>
@@ -37,6 +38,7 @@
 #include "db/config.hh"
 #include "test/perf/perf.hh"
 #include "test/lib/random_utils.hh"
+#include "utils/random_seed.hh"
 #include "transport/server.hh"
 #include "transport/response.hh"
 #include <cstring>
@@ -69,6 +71,12 @@ struct raw_cql_test_config {
     bool create_non_superuser = false;
     unsigned tables = 1;
     std::string json_result_file;
+    // CQL consistency level of data reads and writes (protocol code).
+    uint16_t consistency = 0x0001; // ONE
+    // Keyspace replication factor (0: the default of the server).
+    unsigned replication_factor = 0;
+    // Read back every populated partition at the end.
+    bool verify = false;
 };
 
 } // namespace perf
@@ -172,6 +180,7 @@ class raw_cql_connection {
     sstring _username;
     sstring _password;
     bool _use_prepared = false;
+    uint16_t _consistency = 0x0001;
     std::vector<sstring> _read_stmt_ids;
     std::vector<sstring> _write_stmt_ids;
 
@@ -188,8 +197,8 @@ class raw_cql_connection {
     int16_t _next_new_stream = 0;
 
 public:
-    raw_cql_connection(connected_socket cs, sstring username = {}, sstring password = {}, bool use_prepared = false)
-        : _cs(std::move(cs)), _in(_cs.input()), _out(_cs.output()), _username(std::move(username)), _password(std::move(password)), _use_prepared(use_prepared) {
+    raw_cql_connection(connected_socket cs, sstring username = {}, sstring password = {}, bool use_prepared = false, uint16_t consistency = 0x0001)
+        : _cs(std::move(cs)), _in(_cs.input()), _out(_cs.output()), _username(std::move(username)), _password(std::move(password)), _use_prepared(use_prepared), _consistency(consistency) {
         start_reader();
     }
 
@@ -391,7 +400,7 @@ public:
         frame_builder fb{stream};
         // QUERY frame (v4): <long string><short consistency><byte flags>
         fb.write_long_string(q);
-        fb.write_short(0x0001); // ONE
+        fb.write_short(_consistency);
         fb.write_byte(0); // flags
         auto f = co_await execute_request(stream, fb.finish(cql_binary_opcode::QUERY));
         if (f.opcode == cql_binary_opcode::ERROR) {
@@ -429,11 +438,12 @@ public:
         co_return id;
     }
 
-    future<> execute_prepared(const sstring& id, std::string_view key) {
+    // Returns the number of rows of a ROWS result, or -1 for other results.
+    future<int32_t> execute_prepared(const sstring& id, std::string_view key) {
         auto stream = allocate_stream();
         frame_builder fb{stream};
         fb.write_string(id); // [short bytes]
-        fb.write_short(0x0001); // ONE
+        fb.write_short(_consistency);
         // Flags: VALUES (0x01) | SKIP_METADATA (0x02) = 0x03
         fb.write_byte(0x03);
         fb.write_short(1); // 1 value
@@ -446,6 +456,30 @@ public:
         if (f.opcode == cql_binary_opcode::ERROR) {
             throw std::runtime_error("server returned ERROR to EXECUTE");
         }
+        // RESULT: [int kind]; ROWS (2): [int flags][int columns count]
+        // [paging state if flags & 0x02] (no column specs: SKIP_METADATA
+        // sets flags & 0x04) [int rows count].
+        const char* p = f.payload.get();
+        size_t n = f.payload.size();
+        if (n < 4 || read_be<int32_t>(p) != 0x0002) {
+            co_return -1;
+        }
+        if (n < 12) {
+            throw std::runtime_error("short ROWS result");
+        }
+        int32_t flags = read_be<int32_t>(p + 4);
+        size_t off = 12;
+        if (flags & 0x0002) {
+            if (n < off + 4) {
+                throw std::runtime_error("short ROWS paging state");
+            }
+            int32_t len = read_be<int32_t>(p + off);
+            off += 4 + std::max<int32_t>(len, 0);
+        }
+        if (!(flags & 0x0004) || n < off + 4) {
+            throw std::runtime_error("unexpected ROWS metadata");
+        }
+        co_return read_be<int32_t>(p + off);
     }
 
     future<> prepare_statements(unsigned tables) {
@@ -468,19 +502,23 @@ public:
         }
     }
 
-    future<> read_one(unsigned table_idx, uint64_t seq) {
+    // With prepared statements, returns the number of rows read.
+    future<int32_t> read_one(unsigned table_idx, uint64_t seq) {
         auto key = make_key(seq);
         if (_use_prepared) {
-            co_await execute_prepared(_read_stmt_ids[table_idx], key);
+            co_return co_await execute_prepared(_read_stmt_ids[table_idx], key);
         } else {
             auto key_hex = to_hex(key);
             co_await query_simple(fmt::format("SELECT * FROM ks.cf{} WHERE pk=0x{}", table_idx, key_hex));
+            co_return -1;
         }
     }
 };
 
-static future<> ensure_schema(raw_cql_connection& conn, unsigned tables) {
-    co_await conn.query_simple("CREATE KEYSPACE IF NOT EXISTS ks WITH replication={'class': 'NetworkTopologyStrategy'}");
+static future<> ensure_schema(raw_cql_connection& conn, unsigned tables, unsigned replication_factor = 0) {
+    co_await conn.query_simple(replication_factor
+            ? fmt::format("CREATE KEYSPACE IF NOT EXISTS ks WITH replication={{'class': 'NetworkTopologyStrategy', 'replication_factor': {}}}", replication_factor)
+            : std::string("CREATE KEYSPACE IF NOT EXISTS ks WITH replication={'class': 'NetworkTopologyStrategy'}"));
     for (unsigned i = 0; i < tables; ++i) {
         if (tables > 100 && (i+1) % 100 == 0) {
              std::cout << "Creating schema in progress [" << i+1 << "/" << tables << "]" << std::endl;
@@ -503,7 +541,7 @@ static constexpr std::string_view non_superuser_password = "perf_test_password";
 static std::unique_ptr<raw_cql_connection> make_connection(connected_socket cs, const raw_cql_test_config& cfg) {
     sstring username = cfg.create_non_superuser ? sstring(non_superuser_name) : sstring(cfg.username);
     sstring password = cfg.create_non_superuser ? sstring(non_superuser_password) : sstring(cfg.password);
-    return std::make_unique<raw_cql_connection>(std::move(cs), username, password, cfg.use_prepared);
+    return std::make_unique<raw_cql_connection>(std::move(cs), username, password, cfg.use_prepared, cfg.consistency);
 }
 
 // Perform one logical operation (write or read) using an existing connection.
@@ -653,7 +691,7 @@ static void prepopulate(const raw_cql_test_config& cfg) {
             raw_cql_connection superuser_conn(std::move(superuser_cs), sstring(cfg.username), sstring(cfg.password), false);
             try {
                 superuser_conn.startup().get();
-                ensure_schema(superuser_conn, cfg.tables).get();
+                ensure_schema(superuser_conn, cfg.tables, cfg.replication_factor).get();
                 create_role_with_permissions(superuser_conn, non_superuser_name, non_superuser_password, cfg.tables).get();
             } catch (...) {
                 superuser_conn.stop().get();
@@ -689,7 +727,7 @@ static void prepopulate(const raw_cql_test_config& cfg) {
             try {
                 conn->startup().get();
                 if (!cfg.create_non_superuser) {
-                    ensure_schema(*conn, cfg.tables).get();
+                    ensure_schema(*conn, cfg.tables, cfg.replication_factor).get();
                 }
                 conn->prepare_statements(cfg.tables).get();
                 for (; done < uint64_t(cfg.tables) * cfg.partitions; ++done) {
@@ -744,6 +782,58 @@ static void wait_for_cql(const raw_cql_test_config& cfg, abort_source& as) {
     throw std::runtime_error("Timed out waiting for cql port to become ready");
 }
 
+// Reads back every partition the population wrote (and acknowledged) and
+// reports those that a successful read does not return: with writes and
+// reads at QUORUM and a durable commit log, that is data loss.  Reads that
+// fail are retried on a new connection (servers may be restarting).
+static void verify_population(const raw_cql_test_config& cfg) {
+    uint64_t total = uint64_t(cfg.tables) * cfg.partitions, missing = 0, failed_reads = 0;
+    uint64_t next = 0;
+    while (next < total) {
+        connected_socket cs;
+        try {
+            cs = connect(socket_address{net::inet_address{cfg.remote_host}, cfg.port}).get();
+        } catch (...) {
+            ++failed_reads;
+            if (failed_reads > 10000) {
+                throw std::runtime_error("verify phase: too many failures");
+            }
+            sleep(std::chrono::milliseconds(100)).get();
+            continue;
+        }
+        auto conn = make_connection(std::move(cs), cfg);
+        try {
+            conn->startup().get();
+            conn->prepare_statements(cfg.tables).get();
+            for (; next < total; ++next) {
+                auto rows = conn->read_one(next / cfg.partitions, next % cfg.partitions).get();
+                if (rows == 0) {
+                    ++missing;
+                    fmt::print(std::cerr, "DATA LOSS: table {} partition {} is missing\n", next / cfg.partitions, next % cfg.partitions);
+                }
+            }
+        } catch (...) {
+            ++failed_reads;
+            fmt::print(std::cerr, "Verify: {}; reconnecting\n", std::current_exception());
+            if (failed_reads > 10000) {
+                conn->stop().get();
+                throw std::runtime_error("verify phase: too many failures");
+            }
+        }
+        try {
+            conn->stop().get();
+        } catch (...) {
+        }
+        if (next < total) {
+            sleep(std::chrono::milliseconds(100)).get();
+        }
+    }
+    fmt::print("Verified {} partitions: {} missing ({} failed reads retried)\n", total, missing, failed_reads);
+    if (missing) {
+        throw std::runtime_error(fmt::format("DATA LOSS: {} of {} acknowledged partitions are missing", missing, total));
+    }
+}
+
 static void workload_main(const raw_cql_test_config& cfg, sharded<abort_source>* as) {
     fmt::print("Running test with config: {}\n", cfg);
     auto cleanup = defer([] noexcept {
@@ -757,6 +847,12 @@ static void workload_main(const raw_cql_test_config& cfg, sharded<abort_source>*
         }).get();
     });
     wait_for_cql(cfg, as->local());
+    if (seastar::sim::active()) {
+        // Keys follow the simulation's seed, not the engine's default one.
+        smp::invoke_on_all([] {
+            seastar::testing::local_random_engine.seed(utils::random_seed());
+        }).get();
+    }
     if (cfg.workload != "connect") {
         prepopulate(cfg);
     }
@@ -791,6 +887,9 @@ static void workload_main(const raw_cql_test_config& cfg, sharded<abort_source>*
     }, cfg.concurrency_per_connection * cfg.connections_per_shard, cfg.duration_in_seconds, cfg.operations_per_shard, !cfg.continue_after_error);
     aggregated_perf_results agg(results);
     std::cout << agg << std::endl;
+    if (cfg.verify && cfg.workload != "connect") {
+        verify_population(cfg);
+    }
     if (!cfg.json_result_file.empty()) {
         Json::Value params;
         params["workload"] = cfg.workload;
@@ -839,7 +938,10 @@ std::function<int(int, char**)> perf_cql_raw(std::function<int(int, char**)> scy
             ("connection-per-request", bpo::value<bool>()->default_value(false), "create a fresh connection for every request")
             ("use-prepared", bpo::value<bool>()->default_value(true), "use prepared statements")
             ("json-result", bpo::value<std::string>()->default_value(""), "file to write json results to")
-            ("startup-delay", bpo::value<unsigned>()->default_value(0), "with --remote-host, seconds to wait before connecting (e.g. for the cluster to boot in a simulation)");
+            ("startup-delay", bpo::value<unsigned>()->default_value(0), "with --remote-host, seconds to wait before connecting (e.g. for the cluster to boot in a simulation)")
+            ("consistency", bpo::value<std::string>()->default_value("one"), "consistency level of data reads and writes: one, quorum or all")
+            ("replication-factor", bpo::value<unsigned>()->default_value(0), "replication factor of the keyspace (0: the server's default)")
+            ("verify", bpo::value<bool>()->default_value(false), "at the end, read back every populated partition and fail if one is missing");
         bpo::variables_map vm;
         bpo::store(bpo::command_line_parser(ac,av).options(opts_desc).allow_unregistered().run(), vm);
 
@@ -858,6 +960,18 @@ std::function<int(int, char**)> perf_cql_raw(std::function<int(int, char**)> scy
         c.connection_per_request = vm["connection-per-request"].as<bool>();
         c.use_prepared = vm["use-prepared"].as<bool>();
         c.json_result_file = vm["json-result"].as<std::string>();
+        c.replication_factor = vm["replication-factor"].as<unsigned>();
+        c.verify = vm["verify"].as<bool>();
+        if (auto cl = vm["consistency"].as<std::string>(); cl == "one") {
+            c.consistency = 0x0001;
+        } else if (cl == "quorum") {
+            c.consistency = 0x0004;
+        } else if (cl == "all") {
+            c.consistency = 0x0005;
+        } else {
+            std::cerr << "Unknown --consistency " << cl << ": expected one, quorum or all\n";
+            return 1;
+        }
         auto startup_delay = std::chrono::seconds(vm["startup-delay"].as<unsigned>());
 
         if (!c.username.empty() && c.password.empty()) {

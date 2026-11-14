@@ -93,6 +93,10 @@ def node_config(i, seeds, injections=()):
         "workdir": "data",
         # A unix socket path in a deep run directory exceeds the length limit.
         "maintenance_socket": "ignore",
+        # Acknowledged writes are in the commit log on disk, so a crashed
+        # node does not lose them: what the client's --verify checks.
+        "commitlog_sync": "batch",
+        "commitlog_sync_batch_window_in_ms": 1,
         **({"error_injections_at_startup": list(injections)} if injections else {}),
     }
 
@@ -109,7 +113,8 @@ def main():
     parser.add_argument("--client-delay", type=int, default=60,
                         help="virtual seconds the client waits for the cluster to boot")
     parser.add_argument("--client-args", default="--workload write --partitions 1000 --operations-per-shard 2000"
-                        " --connections-per-shard 2 --concurrency-per-shard 4 --use-prepared 1",
+                        " --connections-per-shard 2 --concurrency-per-shard 4 --use-prepared 1"
+                        " --replication-factor 3 --consistency quorum --verify 1",
                         help="arguments of scylla perf-cql-raw (default: %(default)s)")
     parser.add_argument("--no-client", action="store_true", help="only boot the cluster")
     parser.add_argument("--node-args", default="", help="extra arguments for every scylla node")
