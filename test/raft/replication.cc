@@ -33,6 +33,8 @@ seastar::semaphore snapshot_received(0);
 std::optional<raft::server_id> track_stored_commit_idx;
 raft::index_t stored_commit_idx{0};
 seastar::condition_variable stored_commit_idx_changed;
+bool read_barrier_transport_errors = false;
+size_t read_barrier_rpcs = 0;
 
 std::vector<raft::server_id> to_raft_id_vec(std::vector<node_id> nodes) noexcept {
     std::vector<raft::server_id> ret;

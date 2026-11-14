@@ -60,9 +60,10 @@ struct awaited_conf_change {
 };
 
 // Result types for do_on_leader_with_retries action lambda.
-// retry_with_leader: retry on the specified leader. If the leader is the
-//   same as current, waits for a tick to avoid tight loops (e.g. when a
-//   transient_error redirects us back to the same node).
+// retry_with_leader: retry on the specified leader, or on the current leader
+//   if it is empty. If that is the leader just tried, waits for a tick to
+//   avoid tight loops (e.g. when a transient_error redirects us back to the
+//   same node, or the leader is unreachable but still current).
 // retry_now: retry immediately on the current leader. The action already
 //   waited for state to advance (e.g. wait_for_apply), so no tick needed.
 // done: the action completed successfully, stop retrying.
@@ -956,6 +957,8 @@ future<add_entry_reply> server_impl::execute_add_entry(server_id from, command c
 template <LeaderAction AsyncAction>
 future<> server_impl::do_on_leader_with_retries(seastar::abort_source* as, AsyncAction&& action) {
     server_id leader = _fsm->current_leader();
+    // The leader the last attempt was made on, if it failed with a retry_with_leader.
+    server_id tried{};
 
     check_not_aborted();
     auto gh = _do_on_leader_gate.hold();
@@ -971,21 +974,23 @@ future<> server_impl::do_on_leader_with_retries(seastar::abort_source* as, Async
             leader = _fsm->current_leader();
             continue;
         }
+        if (leader == std::exchange(tried, server_id{})) {
+            // We are about to retry on the leader the last attempt failed on:
+            // the action named it again, or named no leader and we know of no
+            // other (e.g. it is unreachable, or replied with a transient_error
+            // without a leader, and we haven't learned of a new one yet).
+            // Wait for a tick to avoid a tight loop.
+            co_await wait_for_next_tick(as);
+            leader = server_id{};
+            continue;
+        }
         auto result = co_await action(leader);
         if (std::holds_alternative<done>(result)) {
             break;
         }
         if (const auto* r = std::get_if<retry_with_leader>(&result)) {
-            if (r->leader && r->leader == leader) {
-                // The action redirected us back to the same leader.
-                // Wait for a tick to avoid tight loops — this can happen
-                // if the server responds with a transient_error pointing
-                // to itself and we haven't learned of a new leader yet.
-                co_await wait_for_next_tick(as);
-                leader = server_id{};
-            } else {
-                leader = r->leader;
-            }
+            tried = leader;
+            leader = r->leader;
         }
         // retry_now: just loop back immediately
     }

@@ -796,6 +796,34 @@ SEASTAR_THREAD_TEST_CASE(test_wait_for_leader_with_reset) {
     BOOST_CHECK(follower.current_leader() != raft::server_id{});
 }
 
+// A follower whose read barrier fails to reach the leader with a transport_error
+// retries once per tick while it still knows of that leader, rather than in a
+// tight loop.
+SEASTAR_THREAD_TEST_CASE(test_read_barrier_retries_unreachable_leader_once_per_tick) {
+    auto cluster = get_default_cluster(test_case{ .nodes = 3 });
+    cluster.start_all().get();
+    auto stop = defer([&cluster] noexcept { cluster.stop_all().get(); });
+    read_barrier_transport_errors = true;
+    auto reset = defer([] noexcept { read_barrier_transport_errors = false; });
+
+    auto& follower = cluster.get_server(1);
+    follower.wait_for_leader(nullptr).get();
+    cluster.disconnect(1);
+
+    // Well within the election timeout, so the follower keeps the leader.
+    const auto ticks = 3;
+    abort_source as;
+    read_barrier_rpcs = 0;
+    auto barrier = follower.read_barrier(&as);
+    seastar::sleep(ticks * tick_delay).get();
+    BOOST_CHECK(follower.current_leader() == to_raft_id(0));
+    BOOST_CHECK_LE(read_barrier_rpcs, ticks + 2);
+
+    as.request_abort();
+    BOOST_CHECK_THROW(barrier.get(), raft::request_aborted);
+    cluster.connect_all();
+}
+
 // A call to raft::server::wait_for_state_change should complete with
 // raft::stopped_error if the server has been aborted, regardless
 // of the state of the passed abort_source.

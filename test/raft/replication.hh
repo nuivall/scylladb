@@ -344,6 +344,13 @@ extern std::optional<raft::server_id> track_stored_commit_idx;
 extern raft::index_t stored_commit_idx;
 extern seastar::condition_variable stored_commit_idx_changed;
 
+// When true, execute_read_barrier_on_leader() to a disconnected node fails with
+// raft::transport_error, as the raft::rpc interface asks of an unreachable target,
+// instead of std::runtime_error, which read_barrier() does not retry.
+// read_barrier_rpcs counts the calls of execute_read_barrier_on_leader().
+extern bool read_barrier_transport_errors;
+extern size_t read_barrier_rpcs;
+
 // Test connectivity configuration
 struct rpc_config {
     bool drops = false;
@@ -879,6 +886,10 @@ public:
         }
     }
     future<raft::read_barrier_reply> execute_read_barrier_on_leader(raft::server_id id) override {
+        ++read_barrier_rpcs;
+        if (read_barrier_transport_errors && !(*_connected)(id, _id)) {
+            return make_exception_future<raft::read_barrier_reply>(raft::transport_error("nodes are disconnected"));
+        }
         if (!_net.count(id)) {
             return make_exception_future<raft::read_barrier_reply>(std::runtime_error("trying to send a message to an unknown node"));
         }
