@@ -77,8 +77,13 @@ class Cluster:
         self.procs = [None] * len(nodes)
         self.incarnation = [0] * len(nodes)
         self.logs = []
-        for i in range(len(nodes)):
-            self.launch(i)
+        try:
+            for i in range(len(nodes)):
+                self.launch(i)
+        except BaseException:
+            # The nodes started so far would wait for the others forever.
+            self.kill()
+            raise
 
     def launch(self, i):
         node_dir = self.run_dir / f"node-{i}"
@@ -101,6 +106,13 @@ class Cluster:
     def wait(self, timeout):
         """Returns the exit codes, the number of restarts, and the node whose
         failure ended the run (None if none failed)."""
+        try:
+            return self._wait(timeout)
+        except BaseException:
+            self.kill()
+            raise
+
+    def _wait(self, timeout):
         deadline = time.monotonic() + timeout
         codes = [None] * len(self.procs)
         restarts = 0
@@ -140,7 +152,7 @@ class Cluster:
 
     def kill(self):
         for q in self.procs:
-            if q.poll() is None:
+            if q is not None and q.poll() is None:
                 os.killpg(q.pid, signal.SIGKILL)
 
 
