@@ -395,6 +395,16 @@ public:
         }
     }
 
+    // ERROR body: [int code][string message].
+    static sstring describe_error(const temporary_buffer<char>& payload) {
+        if (payload.size() < 6) {
+            return "(malformed)";
+        }
+        auto code = read_be<int32_t>(payload.get());
+        auto len = std::min<size_t>(read_be<uint16_t>(payload.get() + 4), payload.size() - 6);
+        return fmt::format("0x{:04x} {}", code, std::string_view(payload.get() + 6, len));
+    }
+
     future<> query_simple(std::string_view q) {
         auto stream = allocate_stream();
         frame_builder fb{stream};
@@ -454,7 +464,7 @@ public:
 
         auto f = co_await execute_request(stream, fb.finish(cql_binary_opcode::EXECUTE));
         if (f.opcode == cql_binary_opcode::ERROR) {
-            throw std::runtime_error("server returned ERROR to EXECUTE");
+            throw std::runtime_error(fmt::format("server returned ERROR to EXECUTE: {}", describe_error(f.payload)));
         }
         // RESULT: [int kind]; ROWS (2): [int flags][int columns count]
         // [paging state if flags & 0x02] (no column specs: SKIP_METADATA
@@ -746,7 +756,8 @@ static void prepopulate(const raw_cql_test_config& cfg) {
             if (!ep) {
                 break;
             }
-            if (!cfg.continue_after_error || round == 100) {
+            // Up to 10 minutes: servers may be down for a while.
+            if (!cfg.continue_after_error || round == 6000) {
                 std::rethrow_exception(ep);
             }
             fmt::print(std::cerr, "Population: {}; reconnecting\n", ep);

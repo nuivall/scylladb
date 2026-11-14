@@ -158,6 +158,10 @@ def main():
         if not args.no_client and "targets=" not in nemesis:
             # Crash and cut off servers only: the client drives the workload.
             nemesis += f",targets={args.nodes}"
+        if "start_ms=" not in nemesis:
+            # Not while nodes join: one that crashes then may not come back
+            # ("requested to join before but didn't finish").
+            nemesis += f",start_ms={args.client_delay * 1000}"
         cmd += ["--nemesis", nemesis]
     if not args.no_client:
         # The servers run until stopped: end the run with the client.
