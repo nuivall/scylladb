@@ -24,14 +24,13 @@
 #include <xxhash.h>
 #pragma GCC diagnostic pop
 
+#include "utils/random_seed.hh"
+
 namespace replica::logstor {
 
 seastar::logger logstor_logger("logstor");
 
-const uint64_t key_hash_seed = [] {
-    std::random_device rd;
-    return (uint64_t(rd()) << 32) | uint64_t(rd());
-}();
+const uint64_t key_hash_seed = utils::random_seed();
 
 key_hash compute_key_hash(managed_bytes_view key) {
     XXH128_hash_t digest;

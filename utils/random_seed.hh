@@ -26,7 +26,10 @@ inline uint64_t random_seed() {
     if (seastar::sim::active()) {
         return seastar::sim::next(seastar::sim::stream::user);
     }
-    std::random_device rd;
+    // getentropy(), not the default rdrand instruction: a simulation can
+    // virtualize a library call, and some seeds are drawn before it starts
+    // (e.g. by static initializers, see utils/UUID_gen.cc).
+    std::random_device rd("getentropy");
     return (uint64_t(rd()) << 32) | rd();
 }
 
