@@ -175,6 +175,9 @@ else()
     # Every mode for deterministic simulation: virtual time and Scylla's
     # fault points (error injection).
     option(Scylla_DETERMINISTIC "Build for deterministic simulation" OFF)
+    if(Scylla_SIM_COVERAGE)
+        set(Scylla_DETERMINISTIC ON CACHE BOOL "" FORCE)
+    endif()
     if(Scylla_DETERMINISTIC)
         set(Scylla_SIM_CLOCK ON CACHE BOOL "" FORCE)
         add_compile_definitions(SCYLLA_ENABLE_ERROR_INJECTION)
@@ -229,6 +232,13 @@ set_target_properties(absl_strerror PROPERTIES EXCLUDE_FROM_ALL TRUE)
 # SEASTAR_TESTING_MAIN globally. This matches configure.py's global define
 # without leaking into seastar (which would cause duplicate main symbols).
 add_compile_definitions(SEASTAR_TESTING_MAIN)
+
+# Edge coverage of Scylla's own code for feedback-guided simulation
+# (seastar/src/core/sim.cc collects it), not of seastar and abseil.
+option(Scylla_SIM_COVERAGE "Instrument for the simulation's edge coverage" OFF)
+if(Scylla_SIM_COVERAGE)
+    add_compile_options(-fsanitize-coverage=inline-8bit-counters)
+endif()
 
 # System libraries dependencies
 find_package(Boost REQUIRED

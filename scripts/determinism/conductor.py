@@ -95,7 +95,9 @@ class Cluster:
             "--sim-cluster", str(self.shared), "--sim-node", str(i), "--sim-nodes", str(len(self.nodes)),
             "--network-stack", "sim"]
         env = dict(self.env, SEASTAR_SIM_REPRO=str(repro_in),
-                   SEASTAR_SIM_REPRO_OUT=str(self.run_dir / f"node-{i}.{k}.repro"))
+                   SEASTAR_SIM_REPRO_OUT=str(self.run_dir / f"node-{i}.{k}.repro"),
+                   # Edge coverage, in a build with it (configure.py --sim-coverage).
+                   SEASTAR_SIM_COVERAGE_OUT=str(self.run_dir / f"node-{i}.{k}.cov"))
         if i == self.ends_cluster:
             env["SEASTAR_SIM_ENDS_CLUSTER"] = "1"
         log = open(node_dir / "output.txt", "ab")
@@ -253,6 +255,9 @@ def main():
                         help="faults to inject, as key=value,... (interval_ms, partition, partition_min_ms,"
                              " partition_max_ms, reset, crash, down_min_ms, down_max_ms, targets, start_ms); see"
                              " seastar/src/core/sim.cc")
+    parser.add_argument("--override", action="append", default=[], metavar="NODE:SHARD:STREAM:INDEX:VALUE",
+                        help="override one decision of a node's first incarnation (VALUE in hex), as a fuzzer"
+                             " flips a bit of its input: the run follows the seed up to that decision")
     parser.add_argument("--ends-cluster", type=int, default=None, metavar="I",
                         help="when node I exits, the other nodes exit too (at a deterministic point); for"
                              " servers that run until stopped, with a client node that ends the run")
@@ -268,13 +273,20 @@ def main():
     run_dir = pathlib.Path(args.run_dir).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
     manifest = {"nodes": nodes, "seed": seed, "chaos": args.chaos, "fault_probability": args.fault_probability,
-                "nemesis": nemesis, "ends_cluster": args.ends_cluster, "inputs": run_files(run_dir),
+                "nemesis": nemesis, "ends_cluster": args.ends_cluster, "overrides": args.override,
+                "inputs": run_files(run_dir),
                 "run_dir": str(run_dir)}
     (run_dir / "cluster.json").write_text(json.dumps(manifest, indent=2))
 
+    overrides = {}
+    for o in args.override:
+        node, shard, stream, index, value = o.split(":")
+        overrides.setdefault(int(node), []).append(f"override {int(shard)} {stream} {int(index)} {value}\n")
+
     def write_input(i, k, path):
         path.write_text(f"# seastar sim run settings (see conductor.py)\nseed {seed}\nnode {i}\nnodes {len(nodes)}\n"
-                        f"chaos {args.chaos!r}\nfault-probability {args.fault_probability!r}\n")
+                        f"chaos {args.chaos!r}\nfault-probability {args.fault_probability!r}\n"
+                        + "".join(overrides.get(i, []) if k == 0 else []))
 
     print(f"cluster seed {seed}, chaos {args.chaos}, {len(nodes)} nodes, run dir {run_dir}")
     cluster = Cluster(run_dir, nodes, write_input, nemesis, args.ends_cluster)

@@ -852,6 +852,10 @@ arg_parser.add_argument('--deterministic', dest='deterministic', action='store_t
                         help='Build every selected mode for deterministic simulation (docs/dev/deterministic-runtime.md):'
                              ' virtual time (implies --sim-clock) and Scylla\'s fault points (error injection), which'
                              ' otherwise only dev and debug builds have, so that the simulation can fail them')
+arg_parser.add_argument('--sim-coverage', dest='sim_coverage', action='store_true', default=False,
+                        help='Implies --deterministic, and instruments Scylla\'s code for edge coverage'
+                             ' (-fsanitize-coverage=inline-8bit-counters), which guides'
+                             ' scripts/determinism/explore.py')
 arg_parser.add_argument('--split-dwarf', dest='split_dwarf', action='store_true', default=False,
                         help='use of split dwarf (https://gcc.gnu.org/wiki/DebugFission) to speed up linking')
 arg_parser.add_argument('--enable-alloc-failure-injector', dest='alloc_failure_injector', action='store_true', default=False,
@@ -2091,6 +2095,11 @@ if platform.machine() == 'x86_64':
 
 if args.time_trace:
     user_cflags += ' -ftime-trace'
+
+if args.sim_coverage:
+    args.deterministic = True
+    for mode in modes.values():
+        mode['cxxflags'] += ' -fsanitize-coverage=inline-8bit-counters'
 
 if args.deterministic:
     args.sim_clock = True
@@ -3663,6 +3672,7 @@ def configure_using_cmake(args):
         'Scylla_TEST_REPEAT': args.test_repeat,
         'Scylla_ENABLE_LTO': 'ON' if args.lto else 'OFF',
         'Scylla_DETERMINISTIC': 'ON' if args.deterministic else 'OFF',
+        'Scylla_SIM_COVERAGE': 'ON' if args.sim_coverage else 'OFF',
         'Scylla_SIM_CLOCK': 'ON' if args.sim_clock or args.deterministic else 'OFF',
         'Scylla_WITH_DEBUG_INFO' : 'ON' if args.debuginfo else 'OFF',
         'Scylla_USE_PRECOMPILED_HEADER': 'OFF' if args.disable_precompiled_header else 'ON',

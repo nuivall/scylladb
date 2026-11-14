@@ -100,24 +100,78 @@ def count_nemesis_events(run_dir):
     return counts
 
 
-# A log line's template: the message with numbers, ids and addresses
-# taken out, so that one code path gives one template.
-LOG_PREFIX = re.compile(r"^(TRACE|DEBUG|INFO|WARN|ERROR)\s+\S+ \S+ \[shard \d+:?\s*\w*\] (\S+) - ")
-LOG_VARIABLE = re.compile(r"[0-9a-f]{8}-[0-9a-f-]{27}|0x[0-9a-f]+|\b(?=[0-9a-f]*\d)[0-9a-f]{6,}\b|-[0-9a-f]{32}\b"
-                          r"|\d+(\.\d+)*|\{[^{}]*\}|\[[^\[\]]*\]")
+def run_coverage(run_dir):
+    """The edge coverage of a run: {edge index: AFL hit-count bucket bits},
+    merged over its nodes and their incarnations (see write_coverage() in
+    seastar/src/core/sim.cc; needs a build configured with --sim-coverage)."""
+    edges = {}
+    for path in run_dir.glob("node-*.cov"):
+        data = path.read_bytes()
+        for off in range(0, len(data) - 4, 5):
+            index = int.from_bytes(data[off:off + 4], "little")
+            edges[index] = edges.get(index, 0) | data[off + 4]
+    return edges
 
 
-def log_templates(run_dir):
-    """The set of log templates of a run's server nodes: the feedback that
-    guides the exploration, as coverage would (but without instrumenting
-    the build)."""
-    templates = set()
-    for out in run_dir.glob("node-*/output.txt"):
-        for line in out.read_text(errors="replace").splitlines():
-            m = LOG_PREFIX.match(line)
-            if m:
-                templates.add(f"{m.group(1)} {m.group(2)} {LOG_VARIABLE.sub('#', line[m.end():])[:200]}")
-    return templates
+class Virgin:
+    """The edges and hit-count buckets all runs so far reached, as AFL's
+    virgin map: a run is interesting if it reaches a new one."""
+
+    def __init__(self, path, scylla):
+        self.path = path
+        self.build = path.with_suffix(".build")
+        # Edge indexes are those of one binary.
+        build = str(pathlib.Path(scylla).resolve().stat().st_mtime_ns)
+        same = self.build.exists() and self.build.read_text() == build
+        self.bits = bytearray(path.read_bytes()) if same and path.exists() else bytearray()
+        self.build.write_text(build)
+
+    def merge(self, edges):
+        """Adds a run's coverage; returns how many new edge buckets it had."""
+        new = 0
+        if edges:
+            top = max(edges) + 1
+            if len(self.bits) < top:
+                self.bits.extend(bytes(top - len(self.bits)))
+        for index, bits in edges.items():
+            fresh = bits & ~self.bits[index]
+            if fresh:
+                new += bin(fresh).count("1")
+                self.bits[index] |= fresh
+        if new:
+            self.path.write_bytes(self.bits)
+        return new
+
+
+def decision_counts(run_dir):
+    """{node: {stream: decisions}} of the first incarnations' shard 0, from
+    their repro files: where a mutation can override a decision."""
+    counts = {}
+    for path in run_dir.glob("node-*.0.repro"):
+        node = int(path.name.split(".")[0].split("-")[1])
+        for line in path.read_text().splitlines():
+            f = line.split()
+            if f[:2] == ["drawn", "0"]:
+                counts.setdefault(node, {})[f[2]] = int(f[3])
+    return counts
+
+
+def mutate_decisions(parent, rng):
+    """The run of a corpus entry with a few more of its decisions
+    overridden, as AFL flips bits of an input: the same seed, so the run
+    follows the parent's up to the first changed decision."""
+    child = dict(parent)
+    overrides = list(parent.get("overrides", []))
+    nodes = parent["decisions"]
+    for _ in range(rng.choice([1, 1, 2, 4])):
+        node = rng.choice(sorted(nodes))
+        stream = rng.choice(sorted(nodes[node]))
+        index = rng.randrange(nodes[node][stream])
+        overrides.append(f"{node}:0:{stream}:{index}:{rng.getrandbits(64):x}")
+    child["overrides"] = overrides
+    child["parent"] = parent["seed"]
+    child.pop("decisions", None)
+    return child
 
 
 def mutate(parent, rng, args):
@@ -145,7 +199,7 @@ def mutate(parent, rng, args):
     if not child["client_seconds"]:
         child.pop("joiners", None)
         child.pop("join_at", None)
-    for k in ("parent",):
+    for k in ("parent", "decisions", "overrides"):
         child.pop(k, None)
     child["parent"] = parent["seed"]
     return child
@@ -183,7 +237,8 @@ def main():
     parser.add_argument("--timeout", type=float, default=3600)
     parser.add_argument("--no-guided", dest="guided", action="store_false",
                         help="only random configurations; by default half of the runs mutate a configuration"
-                             " whose run logged messages no run had logged before")
+                             " whose run reached edges (or hit counts) no run had reached before (needs a build"
+                             " configured with --sim-coverage)")
     args = parser.parse_args()
 
     work = pathlib.Path(args.work_dir).resolve()
@@ -191,18 +246,21 @@ def main():
     rng = random.Random(args.rng_seed)
     results = work / "results.jsonl"
     # The feedback, kept across invocations on the same work dir.
-    templates_file = work / "templates.txt"
+    virgin = Virgin(work / "virgin.bin", args.scylla)
     corpus_file = work / "corpus.jsonl"
-    seen = set(templates_file.read_text().splitlines()) if templates_file.exists() else set()
     corpus = [json.loads(line) for line in corpus_file.read_text().splitlines()] if corpus_file.exists() else []
     for n in range(args.runs):
-        if args.guided and corpus and rng.random() < 0.5:
-            cfg = mutate(rng.choice(corpus), rng, args)
+        if args.guided and corpus and rng.random() < 0.6:
+            parent = rng.choice(corpus)
+            # Mostly AFL-style decision flips; sometimes another setting.
+            cfg = mutate_decisions(parent, rng) if parent.get("decisions") and rng.random() < 0.7 \
+                else mutate(parent, rng, args)
         else:
             cfg = random_config(rng, args)
         # Same-length names: paths change allocation sizes, so a replay
-        # must run where the run did (see conductor.py).
-        run_dir = work / f"run-{cfg['seed']:010d}"
+        # must run where the run did (see conductor.py).  Mutants of one
+        # seed get the run number.
+        run_dir = work / f"run-{cfg['seed']:010d}-{n:05d}"
         shutil.rmtree(run_dir, ignore_errors=True)
         cmd = [sys.executable, str(HERE / "scylla_cluster.py"), "--scylla", args.scylla, "--nodes", str(cfg["nodes"]),
                "--seed", str(cfg["seed"]), "--chaos", str(cfg["chaos"]), "--run-dir", str(run_dir),
@@ -218,22 +276,24 @@ def main():
             cmd += ["--decommission-at", str(cfg["decommission_at"])]
         if "joiners" in cfg:
             cmd += ["--joiners", str(cfg["joiners"]), "--join-at", str(cfg["join_at"])]
+        for o in cfg.get("overrides", []):
+            cmd += ["--override", o]
         t0 = time.monotonic()
         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elapsed = time.monotonic() - t0
         verdict, manifest = classify(run_dir)
         faults = count_nemesis_events(run_dir)
-        new = log_templates(run_dir) - seen
+        edges = run_coverage(run_dir)
+        if not edges and args.guided and n == 0:
+            print("no edge coverage: the build was not configured with --sim-coverage; runs are random")
+        new = virgin.merge(edges)
         if new:
-            seen |= new
-            with open(templates_file, "a") as f:
-                f.write("".join(t + "\n" for t in sorted(new)))
-            if seen != new:  # not the very first run
-                corpus.append(cfg)
-                with open(corpus_file, "a") as f:
-                    f.write(json.dumps(cfg) + "\n")
+            entry_cfg = dict(cfg, decisions=decision_counts(run_dir))
+            corpus.append(entry_cfg)
+            with open(corpus_file, "a") as f:
+                f.write(json.dumps(entry_cfg) + "\n")
         entry = dict(cfg, verdict=verdict, exit=manifest.get("exit"), restarts=manifest.get("restarts"),
-                     faults=faults, new_templates=len(new), seconds=round(elapsed, 1), run_dir=str(run_dir))
+                     faults=faults, edges=len(edges), new_edges=new, seconds=round(elapsed, 1), run_dir=str(run_dir))
         if verdict not in ("ok", "inconclusive"):
             rp = subprocess.run([sys.executable, str(HERE / "conductor.py"), "--replay", str(run_dir),
                                  "--timeout", str(args.timeout)], capture_output=True, text=True)
@@ -245,7 +305,7 @@ def main():
         print(f"[{n + 1}/{args.runs}] {verdict} seed={cfg['seed']} nodes={cfg['nodes']} chaos={cfg['chaos']}"
               f" nemesis={'yes' if 'nemesis' in cfg else 'no'} {cfg['workload']}/{cfg.get('consistency', 'quorum')}"
               f"{' decommission' if 'decommission_at' in cfg else ''}{' join' if 'joiners' in cfg else ''}"
-              f" faults={sum(faults.values())} new={len(new)} restarts={manifest.get('restarts')} {elapsed:.0f}s {entry.get('replay', '')}", flush=True)
+              f" faults={sum(faults.values())} edges={len(edges)} new={new} restarts={manifest.get('restarts')} {elapsed:.0f}s {entry.get('replay', '')}", flush=True)
     return 0
 
 

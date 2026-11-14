@@ -182,6 +182,17 @@ next to nothing to check inconclusive.
   keeps its run
   directory, and logs each run (with the faults the nemesis struck) to
   `results.jsonl`.
+* The explorer is guided by edge coverage, as AFL is.  `configure.py
+  --sim-coverage` (implies `--deterministic`) compiles Scylla's code with
+  `-fsanitize-coverage=inline-8bit-counters`; each node writes, at exit,
+  the edges it took with the AFL bucket of their hit counts
+  (`node-i.k.cov`, see `write_coverage()` in seastar/src/core/sim.cc).  A
+  run that reaches an edge or bucket no earlier run reached joins the
+  corpus (`corpus.jsonl`, the virgin map in `virgin.bin`).  Most guided
+  runs replay a corpus entry with a few decisions overridden
+  (`conductor.py --override`, the repro files' `drawn` lines say how many
+  decisions each stream took), so they follow it up to the first changed
+  decision and then diverge; the others change one setting of the entry.
 * `scripts/determinism/sweep.py` runs test binaries across seeds and chaos
   levels.
 * `scripts/determinism/fuzz.py` runs a program over and over: fresh seeds

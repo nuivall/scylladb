@@ -109,6 +109,7 @@ def main():
     parser.add_argument("--nodes", type=int, default=3)
     parser.add_argument("--smp", type=int, default=1)
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--override", action="append", default=[], help="see conductor.py --override")
     parser.add_argument("--chaos", type=float, default=0.5)
     parser.add_argument("--run-dir", required=True)
     parser.add_argument("--timeout", type=float, default=3600)
@@ -191,6 +192,8 @@ def main():
            "--timeout", str(args.timeout)]
     if args.seed is not None:
         cmd += ["--seed", str(args.seed)]
+    for o in args.override:
+        cmd += ["--override", o]
     if args.nemesis:
         nemesis = expand_fault_points(args.nemesis)
         if not args.no_client and "targets=" not in nemesis:
