@@ -14,8 +14,9 @@ kept.  Passing runs are deleted.  One line of JSON per run goes to
 <work dir>/results.jsonl.
 
 A run fails when a node exits with an error (an abort, an assertion), the
-client finds acknowledged data missing (DATA LOSS), or the cluster does
-not finish in time.
+client finds acknowledged data missing (DATA LOSS) or a read returning an
+older value than the last acknowledged write (STALE READ), or the cluster
+does not finish in time.
 
 Example:
 
@@ -54,10 +55,26 @@ def random_config(rng, args):
             "down_min_ms=200",
             f"down_max_ms={rng.choice([2000, 10000, 30000])}",
         ])
+    cfg["workload"] = rng.choice(["write", "register"])
+    # Long enough for several nemesis ticks: the nemesis starts with the client.
+    cfg["client_seconds"] = rng.choice([30, 60, 120]) if "nemesis" in cfg else rng.choice([0, 30])
     if args.injections and rng.random() < 0.7:
         cfg["injections"] = "default"
         cfg["injection_probability"] = rng.choice([0.005, 0.02, 0.05, 0.1])
     return cfg
+
+
+def count_nemesis_events(run_dir):
+    """Faults the nemesis struck in a run, by kind (from the nodes' logs)."""
+    kinds = {"cut off": "partitions", "will crash": "crashes", "resetting": "resets"}
+    counts = dict.fromkeys(kinds.values(), 0)
+    for out in run_dir.glob("node-*/output.txt"):
+        for line in out.read_text(errors="replace").splitlines():
+            if "nemesis:" in line:
+                for key, kind in kinds.items():
+                    if key in line:
+                        counts[kind] += 1
+    return counts
 
 
 def classify(run_dir):
@@ -66,6 +83,8 @@ def classify(run_dir):
     client = (run_dir / f"node-{len(codes) - 1}" / "output.txt").read_text(errors="replace") if codes else ""
     if "DATA LOSS" in client:
         return "data-loss", manifest
+    if "STALE READ" in client:
+        return "stale-read", manifest
     if any(c == "timeout" for c in codes):
         return "hang", manifest
     if manifest.get("failed") is not None:
@@ -100,14 +119,18 @@ def main():
                "--timeout", str(args.timeout)]
         if "nemesis" in cfg:
             cmd += ["--nemesis", cfg["nemesis"]]
+        cmd += ["--client-workload", cfg["workload"]]
+        if cfg["client_seconds"]:
+            cmd += ["--client-seconds", str(cfg["client_seconds"])]
         if "injections" in cfg:
             cmd += ["--injections", cfg["injections"], "--injection-probability", str(cfg["injection_probability"])]
         t0 = time.monotonic()
         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elapsed = time.monotonic() - t0
         verdict, manifest = classify(run_dir)
+        faults = count_nemesis_events(run_dir)
         entry = dict(cfg, verdict=verdict, exit=manifest.get("exit"), restarts=manifest.get("restarts"),
-                     seconds=round(elapsed, 1), run_dir=str(run_dir))
+                     faults=faults, seconds=round(elapsed, 1), run_dir=str(run_dir))
         if verdict != "ok":
             rp = subprocess.run([sys.executable, str(HERE / "conductor.py"), "--replay", str(run_dir),
                                  "--timeout", str(args.timeout)], capture_output=True, text=True)
@@ -118,7 +141,7 @@ def main():
             f.write(json.dumps(entry) + "\n")
         print(f"[{n + 1}/{args.runs}] {verdict} seed={cfg['seed']} nodes={cfg['nodes']} chaos={cfg['chaos']}"
               f" nemesis={'yes' if 'nemesis' in cfg else 'no'} injections={cfg.get('injection_probability', 0)}"
-              f" restarts={manifest.get('restarts')} {elapsed:.0f}s {entry.get('replay', '')}", flush=True)
+              f" faults={sum(faults.values())} restarts={manifest.get('restarts')} {elapsed:.0f}s {entry.get('replay', '')}", flush=True)
     return 0
 
 

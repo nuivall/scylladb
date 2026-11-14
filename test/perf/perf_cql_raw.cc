@@ -28,6 +28,7 @@
 #include <seastar/net/socket_defs.hh>
 #include <seastar/coroutine/as_future.hh>
 #include <seastar/core/lowres_clock.hh>
+#include <seastar/util/defer.hh>
 #include <fmt/format.h>
 #include <seastar/util/log.hh>
 #include <signal.h>
@@ -41,7 +42,9 @@
 #include "utils/random_seed.hh"
 #include "transport/server.hh"
 #include "transport/response.hh"
+#include <atomic>
 #include <cstring>
+#include <optional>
 #include <unordered_map>
 #include <stack>
 
@@ -55,7 +58,7 @@ using namespace cql_transport;
 // CQL binary protocol parsing path without any external driver layers.
 
 struct raw_cql_test_config {
-    std::string workload; // read | write | connect
+    std::string workload; // read | write | register | connect
     unsigned partitions;  // number of partitions existing / to write
     unsigned duration_in_seconds;
     unsigned operations_per_shard;
@@ -183,6 +186,10 @@ class raw_cql_connection {
     uint16_t _consistency = 0x0001;
     std::vector<sstring> _read_stmt_ids;
     std::vector<sstring> _write_stmt_ids;
+    // The register workload's statements, when _registers.
+    bool _registers = false;
+    std::vector<sstring> _register_write_stmt_ids;
+    std::vector<sstring> _register_read_stmt_ids;
 
     struct frame {
         cql_binary_opcode opcode;
@@ -448,31 +455,37 @@ public:
         co_return id;
     }
 
-    // Returns the number of rows of a ROWS result, or -1 for other results.
-    future<int32_t> execute_prepared(const sstring& id, std::string_view key) {
+    // Executes a prepared statement with blob values and returns the RESULT payload.
+    future<temporary_buffer<char>> execute_prepared_values(const sstring& id, std::initializer_list<std::string_view> values) {
         auto stream = allocate_stream();
         frame_builder fb{stream};
         fb.write_string(id); // [short bytes]
         fb.write_short(_consistency);
         // Flags: VALUES (0x01) | SKIP_METADATA (0x02) = 0x03
         fb.write_byte(0x03);
-        fb.write_short(1); // 1 value
-        // Value is [int len] + bytes.
-        // Our key is bytes.
-        fb.write_int(key.size());
-        fb.write_raw(key.data(), key.size());
+        fb.write_short(values.size());
+        for (auto v : values) {
+            // Value is [int len] + bytes.
+            fb.write_int(v.size());
+            fb.write_raw(v.data(), v.size());
+        }
 
         auto f = co_await execute_request(stream, fb.finish(cql_binary_opcode::EXECUTE));
         if (f.opcode == cql_binary_opcode::ERROR) {
             throw std::runtime_error(fmt::format("server returned ERROR to EXECUTE: {}", describe_error(f.payload)));
         }
+        co_return std::move(f.payload);
+    }
+
+    // For a ROWS result, the offset of the rows count, or 0 for other results.
+    static size_t rows_count_offset(const temporary_buffer<char>& payload) {
         // RESULT: [int kind]; ROWS (2): [int flags][int columns count]
         // [paging state if flags & 0x02] (no column specs: SKIP_METADATA
         // sets flags & 0x04) [int rows count].
-        const char* p = f.payload.get();
-        size_t n = f.payload.size();
+        const char* p = payload.get();
+        size_t n = payload.size();
         if (n < 4 || read_be<int32_t>(p) != 0x0002) {
-            co_return -1;
+            return 0;
         }
         if (n < 12) {
             throw std::runtime_error("short ROWS result");
@@ -489,7 +502,48 @@ public:
         if (!(flags & 0x0004) || n < off + 4) {
             throw std::runtime_error("unexpected ROWS metadata");
         }
-        co_return read_be<int32_t>(p + off);
+        return off;
+    }
+
+    // Returns the number of rows of a ROWS result, or -1 for other results.
+    future<int32_t> execute_prepared(const sstring& id, std::string_view key) {
+        auto payload = co_await execute_prepared_values(id, {key});
+        auto off = rows_count_offset(payload);
+        co_return off ? read_be<int32_t>(payload.get() + off) : -1;
+    }
+
+    void set_registers(bool registers) {
+        _registers = registers;
+    }
+
+    // Register workload: writes a value to a partition's c0.
+    future<> write_register(unsigned table_idx, uint64_t seq, uint64_t value) {
+        co_await execute_prepared_values(_register_write_stmt_ids[table_idx], {make_key(seq), make_key(value)});
+    }
+
+    // Register workload: reads a partition's c0.  std::nullopt if the
+    // partition is missing; 0 if c0 holds no register value (e.g. as written
+    // by the population).
+    future<std::optional<uint64_t>> read_register(unsigned table_idx, uint64_t seq) {
+        auto payload = co_await execute_prepared_values(_register_read_stmt_ids[table_idx], {make_key(seq)});
+        auto off = rows_count_offset(payload);
+        if (!off) {
+            throw std::runtime_error("register read: not a ROWS result");
+        }
+        const char* p = payload.get();
+        if (read_be<int32_t>(p + off) == 0) {
+            co_return std::nullopt;
+        }
+        // The first row: one [int len][bytes] cell.
+        off += 4;
+        if (payload.size() < off + 4) {
+            throw std::runtime_error("register read: short row");
+        }
+        auto len = read_be<int32_t>(p + off);
+        if (len != sizeof(uint64_t) || payload.size() < off + 4 + len) {
+            co_return 0;
+        }
+        co_return read_be<uint64_t>(p + off + 4);
     }
 
     future<> prepare_statements(unsigned tables) {
@@ -499,6 +553,10 @@ public:
         for (unsigned i = 0; i < tables; ++i) {
             _write_stmt_ids.push_back(co_await prepare_query(fmt::format("INSERT INTO ks.cf{}(pk,c0,c1,c2,c3,c4) VALUES (?,0x01,0x02,0x03,0x04,0x05)", i)));
             _read_stmt_ids.push_back(co_await prepare_query(fmt::format("SELECT * FROM ks.cf{} WHERE pk=?", i)));
+            if (_registers) {
+                _register_write_stmt_ids.push_back(co_await prepare_query(fmt::format("INSERT INTO ks.cf{}(pk,c0) VALUES (?,?)", i)));
+                _register_read_stmt_ids.push_back(co_await prepare_query(fmt::format("SELECT c0 FROM ks.cf{} WHERE pk=?", i)));
+            }
         }
     }
 
@@ -551,7 +609,72 @@ static constexpr std::string_view non_superuser_password = "perf_test_password";
 static std::unique_ptr<raw_cql_connection> make_connection(connected_socket cs, const raw_cql_test_config& cfg) {
     sstring username = cfg.create_non_superuser ? sstring(non_superuser_name) : sstring(cfg.username);
     sstring password = cfg.create_non_superuser ? sstring(non_superuser_password) : sstring(cfg.password);
-    return std::make_unique<raw_cql_connection>(std::move(cs), username, password, cfg.use_prepared, cfg.consistency);
+    auto c = std::make_unique<raw_cql_connection>(std::move(cs), username, password, cfg.use_prepared, cfg.consistency);
+    c->set_registers(cfg.workload == "register");
+    return c;
+}
+
+// The register workload: every partition is a register, written by one
+// writer at a time with increasing values, so that the value a read may
+// return is known: at least the last acknowledged one, at most the last
+// attempted one (a write that failed or timed out may or may not have been
+// applied).  Each writer reads back the register after a successful write,
+// and the verification reads all registers at the end.  This finds stale
+// reads, lost and resurrected writes, which the population check (is the
+// partition there?) cannot.  Only meaningful when writes and reads overlap
+// in a replica (quorum or all).
+struct register_state {
+    uint64_t attempted = 0; // the highest value written, acknowledged or not
+    uint64_t acked = 0;     // the highest value whose write was acknowledged
+    bool busy = false;      // a writer is at it
+};
+// One per partition of every table (table * partitions + partition), owned
+// by shard index % smp::count: only that shard's writers touch it.
+static std::vector<register_state> registers;
+static std::atomic<uint64_t> stale_reads{0};
+
+static void check_register(const raw_cql_test_config& cfg, uint64_t idx, const register_state& r,
+        std::optional<uint64_t> value, std::string_view when) {
+    if (cfg.consistency == 0x0001) {
+        return; // ONE: a read need not see a write
+    }
+    if (!value) {
+        // A missing partition is the population check's business.
+        return;
+    }
+    if (*value < r.acked || *value > r.attempted) {
+        ++stale_reads;
+        fmt::print(std::cerr, "STALE READ: table {} partition {} {}: read {}, acknowledged {}, attempted {}\n",
+                idx / cfg.partitions, idx % cfg.partitions, when, *value, r.acked, r.attempted);
+    }
+}
+
+static future<> do_register_op(raw_cql_connection& c, const raw_cql_test_config& cfg) {
+    const uint64_t shards = smp::count, shard = this_shard_id();
+    const uint64_t total = registers.size();
+    if (total <= shard) {
+        co_return;
+    }
+    const uint64_t owned = (total - shard + shards - 1) / shards;
+    uint64_t idx = 0;
+    register_state* r = nullptr;
+    for (int attempt = 0; attempt < 8 && !r; ++attempt) {
+        idx = shard + shards * tests::random::get_int<uint64_t>(owned - 1);
+        if (!registers[idx].busy) {
+            r = &registers[idx];
+        }
+    }
+    if (!r) {
+        co_return;
+    }
+    r->busy = true;
+    auto release = defer([r] noexcept { r->busy = false; });
+    const unsigned table = idx / cfg.partitions;
+    const uint64_t key = idx % cfg.partitions;
+    const auto value = ++r->attempted;
+    co_await c.write_register(table, key, value);
+    r->acked = value;
+    check_register(cfg, idx, *r, co_await c.read_register(table, key), "after its write");
 }
 
 // Perform one logical operation (write or read) using an existing connection.
@@ -561,6 +684,8 @@ static future<> do_request(raw_cql_connection& c, const raw_cql_test_config& cfg
     unsigned t = table_idx++ % cfg.tables;
     if (cfg.workload == "write") {
         co_await c.write_one(t, seq);
+    } else if (cfg.workload == "register") {
+        co_await do_register_op(c, cfg);
     } else {
         co_await c.read_one(t, seq);
     }
@@ -822,7 +947,14 @@ static void verify_population(const raw_cql_test_config& cfg) {
             conn->startup().get();
             conn->prepare_statements(cfg.tables).get();
             for (; next < total; ++next) {
-                auto rows = conn->read_one(next / cfg.partitions, next % cfg.partitions).get();
+                int32_t rows;
+                if (cfg.workload == "register") {
+                    auto value = conn->read_register(next / cfg.partitions, next % cfg.partitions).get();
+                    rows = value ? 1 : 0;
+                    check_register(cfg, next, registers[next], value, "at the end");
+                } else {
+                    rows = conn->read_one(next / cfg.partitions, next % cfg.partitions).get();
+                }
                 if (rows == 0) {
                     ++missing;
                     fmt::print(std::cerr, "DATA LOSS: table {} partition {} is missing\n", next / cfg.partitions, next % cfg.partitions);
@@ -848,6 +980,9 @@ static void verify_population(const raw_cql_test_config& cfg) {
     if (missing) {
         throw std::runtime_error(fmt::format("DATA LOSS: {} of {} acknowledged partitions are missing", missing, total));
     }
+    if (stale_reads) {
+        throw std::runtime_error(fmt::format("STALE READ: {} reads returned a value never written last", stale_reads.load()));
+    }
 }
 
 static void workload_main(const raw_cql_test_config& cfg, sharded<abort_source>* as) {
@@ -872,6 +1007,8 @@ static void workload_main(const raw_cql_test_config& cfg, sharded<abort_source>*
     if (cfg.workload != "connect") {
         prepopulate(cfg);
     }
+    // Every partition is populated: a register reading 0.
+    registers.assign(uint64_t(cfg.tables) * cfg.partitions, register_state{});
     try {
         wait_for_compactions(cfg);
     } catch (...) {
@@ -905,6 +1042,8 @@ static void workload_main(const raw_cql_test_config& cfg, sharded<abort_source>*
     std::cout << agg << std::endl;
     if (cfg.verify && cfg.workload != "connect") {
         verify_population(cfg);
+    } else if (stale_reads) {
+        throw std::runtime_error(fmt::format("STALE READ: {} reads returned a value never written last", stale_reads.load()));
     }
     if (!cfg.json_result_file.empty()) {
         Json::Value params;
@@ -939,7 +1078,7 @@ std::function<int(int, char**)> perf_cql_raw(std::function<int(int, char**)> scy
         raw_cql_test_config c;
         bpo::options_description opts_desc;
         opts_desc.add_options()
-            ("workload", bpo::value<std::string>()->default_value("read"), "workload type: read|write|connect")
+            ("workload", bpo::value<std::string>()->default_value("read"), "workload type: read|write|register|connect (register: see register_state)")
             ("partitions", bpo::value<unsigned>()->default_value(10000), "number of partitions")
             ("tables", bpo::value<unsigned>()->default_value(1), "number of tables")
             ("duration", bpo::value<unsigned>()->default_value(5), "test duration seconds")
@@ -998,8 +1137,12 @@ std::function<int(int, char**)> perf_cql_raw(std::function<int(int, char**)> scy
             std::cerr << "--create-non-superuser requires both --username and --password" << std::endl;
             return 1;
         }
-        if (c.workload != "read" && c.workload != "write" && c.workload != "connect") {
+        if (c.workload != "read" && c.workload != "write" && c.workload != "register" && c.workload != "connect") {
             std::cerr << "Unknown workload: " << c.workload << "\n"; return 1;
+        }
+        if (c.workload == "register" && !c.use_prepared) {
+            std::cerr << "--workload register needs --use-prepared 1\n";
+            return 1;
         }
 
         // Remove test options to not disturb scylla main app

@@ -112,10 +112,18 @@ def main():
     parser.add_argument("--timeout", type=float, default=3600)
     parser.add_argument("--client-delay", type=int, default=60,
                         help="virtual seconds the client waits for the cluster to boot")
-    parser.add_argument("--client-args", default="--workload write --partitions 1000 --operations-per-shard 2000"
+    parser.add_argument("--client-workload", default="write", choices=["write", "register"],
+                        help="write: overwrite random partitions, check that none is lost; register: also check"
+                             " that reads return the last acknowledged values (default: %(default)s)")
+    parser.add_argument("--client-args", default="--partitions 1000"
                         " --connections-per-shard 2 --concurrency-per-shard 4 --use-prepared 1"
                         " --replication-factor 3 --consistency quorum --verify 1",
                         help="arguments of scylla perf-cql-raw (default: %(default)s)")
+    parser.add_argument("--client-ops", type=int, default=2000,
+                        help="operations per client shard (default: %(default)s)")
+    parser.add_argument("--client-seconds", type=int, default=0,
+                        help="run the workload for this many virtual seconds instead of --client-ops operations,"
+                             " so that the nemesis has time to strike")
     parser.add_argument("--no-client", action="store_true", help="only boot the cluster")
     parser.add_argument("--node-args", default="", help="extra arguments for every scylla node")
     parser.add_argument("--nemesis", default="", help="faults to inject (see conductor.py --nemesis)")
@@ -147,7 +155,11 @@ def main():
         conf.write_text(yaml.safe_dump(node_config(i, seeds, injections)))
         nodes.append(f"{scylla} --options-file {conf} {common} {args.node_args}")
     if not args.no_client:
-        client_args = args.client_args
+        client_args = f"--workload {args.client_workload} {args.client_args}"
+        if args.client_seconds:
+            client_args += f" --operations-per-shard 0 --duration {args.client_seconds}"
+        else:
+            client_args += f" --operations-per-shard {args.client_ops}"
         if args.nemesis:
             # Survive server crashes and connection resets: reconnect.
             client_args += " --continue-after-error 1 --connection-per-request 1"

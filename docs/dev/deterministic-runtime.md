@@ -124,12 +124,30 @@ When the client exits (`--ends-cluster`), the other nodes stop at their
 next turns.  A node that exits on its own (`exit`, `_exit`) gives up its
 place in the pacer.
 
+The client checks what the cluster acknowledged (`--verify`, writes and
+reads at quorum, RF 3).  `--client-workload write` overwrites random
+partitions and at the end reads back every partition: a missing one is
+DATA LOSS.  `--client-workload register` makes each partition a register
+written by one writer at a time with increasing values, so a read must
+return at least the last acknowledged value and at most the last
+attempted one (a failed or timed-out write may or may not have been
+applied); each writer reads back after its write, and every register is
+read at the end.  Anything else is a STALE READ: lost or resurrected
+writes, reads that miss a quorum write.  `--client-seconds S` runs the
+workload for S virtual seconds rather than a number of operations, so that
+the nemesis, which starts with the client, has time to strike.
+
 `scylla_cluster.py --injections default` (or `name[:probability],...`)
 enables error injections that fire with a probability decided by the
 `fault` stream; it needs a build with error injection (dev or debug).
 
 ## Exploring
 
+* `scripts/determinism/explore.py` runs `scylla_cluster.py` with random
+  seeds, chaos levels, cluster sizes, workloads, nemesis settings and
+  error injections, replays every failure to confirm it, keeps its run
+  directory, and logs each run (with the faults the nemesis struck) to
+  `results.jsonl`.
 * `scripts/determinism/sweep.py` runs test binaries across seeds and chaos
   levels.
 * `scripts/determinism/fuzz.py` runs a program over and over: fresh seeds
