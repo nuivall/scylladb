@@ -730,7 +730,12 @@ static void prepopulate(const raw_cql_test_config& cfg) {
                 sleep(std::chrono::milliseconds(25)).get();
             }
             if (!cs) {
-                throw std::runtime_error("populate phase: failed to connect");
+                // The server may be down for a while (simulated crashes).
+                if (!cfg.continue_after_error || round == 6000) {
+                    throw std::runtime_error("populate phase: failed to connect");
+                }
+                sleep(std::chrono::milliseconds(100)).get();
+                continue;
             }
             auto conn = make_connection(std::move(cs), cfg);
             std::exception_ptr ep;

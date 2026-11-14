@@ -191,6 +191,10 @@ def replay(args):
         def write_input(i, k, path):
             recorded = orig / f"node-{i}.{k}.repro"
             if not recorded.exists():
+                # An incarnation killed before it wrote its repro file (the
+                # run ended meanwhile): it started from this input.
+                recorded = orig / f"node-{i}.{k}.in"
+            if not recorded.exists():
                 raise RuntimeError(f"the original run has no {recorded.name}: node {i} restarted more often")
             path.write_bytes(recorded.read_bytes())
 
