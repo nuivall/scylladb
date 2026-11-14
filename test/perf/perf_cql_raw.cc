@@ -83,6 +83,18 @@ struct raw_cql_test_config {
     // Hosts to send data operations to, one picked at random per connection
     // (empty: remote_host).
     std::vector<std::string> coordinators;
+    // Topology operations to run during the workload: (seconds after it
+    // starts, operation, host).
+    struct topology_op {
+        unsigned at_seconds;
+        std::string op;
+        std::string host;
+    };
+    std::vector<topology_op> topology_ops;
+    // Appended to CREATE KEYSPACE (e.g. "AND consistency = 'global'").
+    std::string keyspace_options;
+    // Register workload through LWT: conditional writes, SERIAL reads.
+    bool lwt = false;
 };
 
 } // namespace perf
@@ -191,6 +203,7 @@ class raw_cql_connection {
     std::vector<sstring> _write_stmt_ids;
     // The register workload's statements, when _registers.
     bool _registers = false;
+    bool _lwt = false;
     std::vector<sstring> _register_write_stmt_ids;
     std::vector<sstring> _register_read_stmt_ids;
 
@@ -459,11 +472,12 @@ public:
     }
 
     // Executes a prepared statement with blob values and returns the RESULT payload.
-    future<temporary_buffer<char>> execute_prepared_values(const sstring& id, std::initializer_list<std::string_view> values) {
+    future<temporary_buffer<char>> execute_prepared_values(const sstring& id, std::initializer_list<std::string_view> values,
+            std::optional<uint16_t> consistency = {}) {
         auto stream = allocate_stream();
         frame_builder fb{stream};
         fb.write_string(id); // [short bytes]
-        fb.write_short(_consistency);
+        fb.write_short(consistency.value_or(_consistency));
         // Flags: VALUES (0x01) | SKIP_METADATA (0x02) = 0x03
         fb.write_byte(0x03);
         fb.write_short(values.size());
@@ -515,20 +529,34 @@ public:
         co_return off ? read_be<int32_t>(payload.get() + off) : -1;
     }
 
-    void set_registers(bool registers) {
+    void set_registers(bool registers, bool lwt) {
         _registers = registers;
+        _lwt = lwt;
     }
 
-    // Register workload: writes a value to a partition's c0.
-    future<> write_register(unsigned table_idx, uint64_t seq, uint64_t value) {
-        co_await execute_prepared_values(_register_write_stmt_ids[table_idx], {make_key(seq), make_key(value)});
+    // Register workload: writes a value to a partition's c0.  Returns false
+    // if an LWT write was not applied.
+    future<bool> write_register(unsigned table_idx, uint64_t seq, uint64_t value) {
+        if (!_lwt) {
+            co_await execute_prepared_values(_register_write_stmt_ids[table_idx], {make_key(seq), make_key(value)});
+            co_return true;
+        }
+        auto payload = co_await execute_prepared_values(_register_write_stmt_ids[table_idx], {make_key(value), make_key(seq)});
+        // ROWS with the [applied] boolean first.
+        auto off = rows_count_offset(payload);
+        if (!off || read_be<int32_t>(payload.get() + off) < 1 || payload.size() < off + 9) {
+            throw std::runtime_error("LWT write: no [applied] in the result");
+        }
+        co_return read_be<int32_t>(payload.get() + off + 4) == 1 && payload[off + 8] != 0;
     }
 
     // Register workload: reads a partition's c0.  std::nullopt if the
     // partition is missing; 0 if c0 holds no register value (e.g. as written
     // by the population).
     future<std::optional<uint64_t>> read_register(unsigned table_idx, uint64_t seq) {
-        auto payload = co_await execute_prepared_values(_register_read_stmt_ids[table_idx], {make_key(seq)});
+        // LWT: a SERIAL read, which also completes a write in progress.
+        auto payload = co_await execute_prepared_values(_register_read_stmt_ids[table_idx], {make_key(seq)},
+                _lwt ? std::optional<uint16_t>(0x0008) : std::nullopt);
         auto off = rows_count_offset(payload);
         if (!off) {
             throw std::runtime_error("register read: not a ROWS result");
@@ -557,7 +585,9 @@ public:
             _write_stmt_ids.push_back(co_await prepare_query(fmt::format("INSERT INTO ks.cf{}(pk,c0,c1,c2,c3,c4) VALUES (?,0x01,0x02,0x03,0x04,0x05)", i)));
             _read_stmt_ids.push_back(co_await prepare_query(fmt::format("SELECT * FROM ks.cf{} WHERE pk=?", i)));
             if (_registers) {
-                _register_write_stmt_ids.push_back(co_await prepare_query(fmt::format("INSERT INTO ks.cf{}(pk,c0) VALUES (?,?)", i)));
+                _register_write_stmt_ids.push_back(co_await prepare_query(_lwt
+                        ? fmt::format("UPDATE ks.cf{} SET c0=? WHERE pk=? IF EXISTS", i)
+                        : fmt::format("INSERT INTO ks.cf{}(pk,c0) VALUES (?,?)", i)));
                 _register_read_stmt_ids.push_back(co_await prepare_query(fmt::format("SELECT c0 FROM ks.cf{} WHERE pk=?", i)));
             }
         }
@@ -586,10 +616,12 @@ public:
     }
 };
 
-static future<> ensure_schema(raw_cql_connection& conn, unsigned tables, unsigned replication_factor = 0) {
-    co_await conn.query_simple(replication_factor
+static future<> ensure_schema(raw_cql_connection& conn, unsigned tables, unsigned replication_factor = 0,
+        std::string_view keyspace_options = {}) {
+    co_await conn.query_simple(fmt::format("{} {}", replication_factor
             ? fmt::format("CREATE KEYSPACE IF NOT EXISTS ks WITH replication={{'class': 'NetworkTopologyStrategy', 'replication_factor': {}}}", replication_factor)
-            : std::string("CREATE KEYSPACE IF NOT EXISTS ks WITH replication={'class': 'NetworkTopologyStrategy'}"));
+            : std::string("CREATE KEYSPACE IF NOT EXISTS ks WITH replication={'class': 'NetworkTopologyStrategy'}"),
+            keyspace_options));
     for (unsigned i = 0; i < tables; ++i) {
         if (tables > 100 && (i+1) % 100 == 0) {
              std::cout << "Creating schema in progress [" << i+1 << "/" << tables << "]" << std::endl;
@@ -613,7 +645,7 @@ static std::unique_ptr<raw_cql_connection> make_connection(connected_socket cs, 
     sstring username = cfg.create_non_superuser ? sstring(non_superuser_name) : sstring(cfg.username);
     sstring password = cfg.create_non_superuser ? sstring(non_superuser_password) : sstring(cfg.password);
     auto c = std::make_unique<raw_cql_connection>(std::move(cs), username, password, cfg.use_prepared, cfg.consistency);
-    c->set_registers(cfg.workload == "register");
+    c->set_registers(cfg.workload == "register", cfg.lwt);
     return c;
 }
 
@@ -675,7 +707,10 @@ static future<> do_register_op(raw_cql_connection& c, const raw_cql_test_config&
     const unsigned table = idx / cfg.partitions;
     const uint64_t key = idx % cfg.partitions;
     const auto value = ++r->attempted;
-    co_await c.write_register(table, key, value);
+    if (!co_await c.write_register(table, key, value)) {
+        // Not applied: the partition is gone, which the population check reports.
+        co_return;
+    }
     r->acked = value;
     check_register(cfg, idx, *r, co_await c.read_register(table, key), "after its write");
 }
@@ -776,6 +811,55 @@ static void wait_for_compactions(const raw_cql_test_config& cfg) {
     throw std::runtime_error("Timed out waiting for compactions to drain (endpoint did not return empty JSON array)");
 }
 
+// Sends an HTTP request to the REST API of a node and returns the status line.
+static future<sstring> rest_request(std::string_view host, std::string_view method, std::string_view path) {
+    auto cs = co_await connect(socket_address{net::inet_address{sstring(host)}, 10000});
+    auto in = cs.input();
+    auto out = cs.output();
+    std::exception_ptr ep;
+    sstring resp;
+    try {
+        co_await out.write(seastar::format("{} {} HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", method, path, host));
+        co_await out.flush();
+        while (auto buf = co_await in.read()) {
+            resp.append(buf.get(), buf.size());
+        }
+    } catch (...) {
+        ep = std::current_exception();
+    }
+    co_await out.close();
+    co_await in.close();
+    if (ep) {
+        std::rethrow_exception(ep);
+    }
+    auto eol = resp.find("\r\n");
+    auto body = resp.find("\r\n\r\n");
+    co_return resp.substr(0, eol) + (body == sstring::npos ? "" : " " + resp.substr(body + 4, 300));
+}
+
+// Runs the topology operations of --topology at their times.  Under faults
+// an operation may fail: that is logged, not a test failure (the oracles
+// judge the data).
+static future<> run_topology_ops(raw_cql_test_config cfg) {
+    auto start = std::chrono::steady_clock::now();
+    for (auto& t : cfg.topology_ops) {
+        co_await sleep(std::max(std::chrono::steady_clock::duration::zero(),
+                start + std::chrono::seconds(t.at_seconds) - std::chrono::steady_clock::now()));
+        fmt::print("Topology: {} {} starts\n", t.op, t.host);
+        try {
+            sstring status;
+            if (t.op == "decommission") {
+                status = co_await rest_request(t.host, "POST", "/storage_service/decommission");
+            } else {
+                throw std::runtime_error("unknown topology operation");
+            }
+            fmt::print("Topology: {} {}: {}\n", t.op, t.host, status);
+        } catch (...) {
+            fmt::print("Topology: {} {} failed: {}\n", t.op, t.host, std::current_exception());
+        }
+    }
+}
+
 // Thread-local connection pool state extracted so that initialization can be performed
 // outside of the timed body passed to time_parallel (avoids depressing the first TPS sample).
 static thread_local std::vector<std::unique_ptr<raw_cql_connection>> tl_conns;
@@ -838,7 +922,7 @@ static void prepopulate(const raw_cql_test_config& cfg) {
             raw_cql_connection superuser_conn(std::move(superuser_cs), sstring(cfg.username), sstring(cfg.password), false);
             try {
                 superuser_conn.startup().get();
-                ensure_schema(superuser_conn, cfg.tables, cfg.replication_factor).get();
+                ensure_schema(superuser_conn, cfg.tables, cfg.replication_factor, cfg.keyspace_options).get();
                 create_role_with_permissions(superuser_conn, non_superuser_name, non_superuser_password, cfg.tables).get();
             } catch (...) {
                 superuser_conn.stop().get();
@@ -879,7 +963,7 @@ static void prepopulate(const raw_cql_test_config& cfg) {
             try {
                 conn->startup().get();
                 if (!cfg.create_non_superuser) {
-                    ensure_schema(*conn, cfg.tables, cfg.replication_factor).get();
+                    ensure_schema(*conn, cfg.tables, cfg.replication_factor, cfg.keyspace_options).get();
                 }
                 conn->prepare_statements(cfg.tables).get();
                 for (; done < uint64_t(cfg.tables) * cfg.partitions; ++done) {
@@ -1039,6 +1123,7 @@ static void workload_main(const raw_cql_test_config& cfg, sharded<abort_source>*
             throw;
         }
     }
+    auto topology = run_topology_ops(cfg);
     auto results = time_parallel([cfg, as] () -> future<> {
         as->local().check();
         if (cfg.connection_per_request || cfg.workload == "connect") {
@@ -1050,6 +1135,7 @@ static void workload_main(const raw_cql_test_config& cfg, sharded<abort_source>*
             co_await do_request(c, cfg);
         }
     }, cfg.concurrency_per_connection * cfg.connections_per_shard, cfg.duration_in_seconds, cfg.operations_per_shard, !cfg.continue_after_error);
+    topology.get();
     aggregated_perf_results agg(results);
     std::cout << agg << std::endl;
     if (cfg.verify && cfg.workload != "connect") {
@@ -1109,6 +1195,9 @@ std::function<int(int, char**)> perf_cql_raw(std::function<int(int, char**)> scy
             ("consistency", bpo::value<std::string>()->default_value("one"), "consistency level of data reads and writes: one, quorum or all")
             ("replication-factor", bpo::value<unsigned>()->default_value(0), "replication factor of the keyspace (0: the server's default)")
             ("verify", bpo::value<bool>()->default_value(false), "at the end, read back every populated partition and fail if one is missing")
+            ("topology", bpo::value<std::string>()->default_value(""), "topology operations during the workload, as seconds:operation:host,... (operations: decommission)")
+            ("keyspace-options", bpo::value<std::string>()->default_value(""), "appended to CREATE KEYSPACE, e.g. \"AND consistency = 'global'\"")
+            ("lwt", bpo::value<bool>()->default_value(false), "register workload: write with LWT (UPDATE ... IF EXISTS) and read at SERIAL")
             ("coordinators", bpo::value<std::string>()->default_value(""), "with --remote-host, comma-separated hosts to send data operations to, one picked at random per connection (default: the remote host)");
         bpo::variables_map vm;
         bpo::store(bpo::command_line_parser(ac,av).options(opts_desc).allow_unregistered().run(), vm);
@@ -1130,6 +1219,21 @@ std::function<int(int, char**)> perf_cql_raw(std::function<int(int, char**)> scy
         c.json_result_file = vm["json-result"].as<std::string>();
         c.replication_factor = vm["replication-factor"].as<unsigned>();
         c.verify = vm["verify"].as<bool>();
+        c.keyspace_options = vm["keyspace-options"].as<std::string>();
+        c.lwt = vm["lwt"].as<bool>();
+        if (auto ops = vm["topology"].as<std::string>(); !ops.empty()) {
+            std::vector<std::string> items;
+            boost::split(items, ops, boost::is_any_of(","));
+            for (auto& item : items) {
+                std::vector<std::string> parts;
+                boost::split(parts, item, boost::is_any_of(":"));
+                if (parts.size() != 3) {
+                    std::cerr << "Bad --topology item " << item << ": expected seconds:operation:host\n";
+                    return 1;
+                }
+                c.topology_ops.push_back({unsigned(std::stoul(parts[0])), parts[1], parts[2]});
+            }
+        }
         if (auto hosts = vm["coordinators"].as<std::string>(); !hosts.empty()) {
             boost::split(c.coordinators, hosts, boost::is_any_of(","));
         }

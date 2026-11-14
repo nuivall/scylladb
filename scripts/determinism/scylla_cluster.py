@@ -65,7 +65,7 @@ def parse_injections(spec, default_probability):
     return out
 
 
-def node_config(i, seeds, injections=()):
+def node_config(i, seeds, injections=(), experimental=()):
     addr = f"127.0.0.{i + 1}"
     return {
         "cluster_name": "sim",
@@ -98,6 +98,7 @@ def node_config(i, seeds, injections=()):
         "commitlog_sync": "batch",
         "commitlog_sync_batch_window_in_ms": 1,
         **({"error_injections_at_startup": list(injections)} if injections else {}),
+        **({"experimental_features": list(experimental)} if experimental else {}),
     }
 
 
@@ -124,6 +125,16 @@ def main():
     parser.add_argument("--client-seconds", type=int, default=0,
                         help="run the workload for this many virtual seconds instead of --client-ops operations,"
                              " so that the nemesis has time to strike")
+    parser.add_argument("--lwt", action="store_true",
+                        help="register workload through LWT: conditional writes, SERIAL reads")
+    parser.add_argument("--strong", action="store_true",
+                        help="strongly consistent tables (keyspace consistency = 'global', on tablets)")
+    parser.add_argument("--joiners", type=int, default=0,
+                        help="servers that join the cluster during the workload, --join-at seconds into it")
+    parser.add_argument("--join-at", type=int, default=10)
+    parser.add_argument("--decommission-at", type=int, default=None,
+                        help="decommission the last of the --nodes servers this many seconds into the workload"
+                             " (the nemesis spares it)")
     parser.add_argument("--no-client", action="store_true", help="only boot the cluster")
     parser.add_argument("--node-args", default="", help="extra arguments for every scylla node")
     parser.add_argument("--nemesis", default="", help="faults to inject (see conductor.py --nemesis)")
@@ -144,7 +155,9 @@ def main():
              f" --abort-on-lsa-bad-alloc 1 --abort-on-seastar-bad-alloc --abort-on-internal-error 1" \
              f" --abort-on-ebadf 1 --collectd 0 --max-task-backlog 1000"
     nodes = []
-    for i in range(args.nodes):
+    experimental = ["strongly-consistent-tables"] if args.strong else []
+    servers = args.nodes + args.joiners
+    for i in range(servers):
         (run_dir / f"node-{i}").mkdir(parents=True, exist_ok=True)
         conf = run_dir / f"node-{i}" / "scylla.yaml"
         injections = parse_injections(args.injections, args.injection_probability)
@@ -152,19 +165,27 @@ def main():
             # Not while the node starts and joins: a failed join just ends
             # the run (see utils/error_injection.hh).
             inj.setdefault("after_ms", str(args.client_delay * 1000))
-        conf.write_text(yaml.safe_dump(node_config(i, seeds, injections)))
-        nodes.append(f"{scylla} --options-file {conf} {common} {args.node_args}")
+        conf.write_text(yaml.safe_dump(node_config(i, seeds, injections, experimental)))
+        # A joiner sleeps (in virtual time) until it is due to join.
+        delay = f"env SEASTAR_SIM_START_DELAY_MS={(args.client_delay + args.join_at) * 1000} " if i >= args.nodes else ""
+        nodes.append(f"{delay}{scylla} --options-file {conf} {common} {args.node_args}")
     if not args.no_client:
         client_args = f"--workload {args.client_workload} {args.client_args}"
         if args.client_seconds:
             client_args += f" --operations-per-shard 0 --duration {args.client_seconds}"
         else:
             client_args += f" --operations-per-shard {args.client_ops}"
+        if args.lwt:
+            client_args += " --lwt 1"
+        if args.strong:
+            client_args += " --keyspace-options \"AND tablets = {'initial': 4} AND consistency = 'global'\""
+        if args.decommission_at is not None:
+            client_args += f" --topology {args.decommission_at}:decommission:127.0.0.{args.nodes}"
         if args.nemesis:
             # Survive server crashes and connection resets: reconnect.
             client_args += " --continue-after-error 1 --connection-per-request 1"
         # Any server coordinates: the client goes on while some are down.
-        client_args += " --coordinators " + ",".join(f"127.0.0.{i + 1}" for i in range(args.nodes))
+        client_args += " --coordinators " + ",".join(f"127.0.0.{i + 1}" for i in range(servers))
         nodes.append(f"{scylla} perf-cql-raw --remote-host 127.0.0.1 --startup-delay {args.client_delay}"
                      f" {client_args} --smp {args.smp} -m 512M --overprovisioned")
     cmd = [sys.executable, str(HERE / "conductor.py"), "--run-dir", str(run_dir), "--chaos", str(args.chaos),
@@ -175,7 +196,9 @@ def main():
         nemesis = args.nemesis
         if not args.no_client and "targets=" not in nemesis:
             # Crash and cut off servers only: the client drives the workload.
-            nemesis += f",targets={args.nodes}"
+            # Nor the node to decommission (a restart after it left fails)
+            # or joiners (one that crashes while joining may not come back).
+            nemesis += f",targets={args.nodes - (args.decommission_at is not None)}"
         if "start_ms=" not in nemesis:
             # Not while nodes join: one that crashes then may not come back
             # ("requested to join before but didn't finish").
@@ -183,7 +206,7 @@ def main():
         cmd += ["--nemesis", nemesis]
     if not args.no_client:
         # The servers run until stopped: end the run with the client.
-        cmd += ["--ends-cluster", str(args.nodes)]
+        cmd += ["--ends-cluster", str(servers)]
     for n in nodes:
         cmd += ["--node", n]
     return subprocess.run(cmd).returncode
