@@ -45,7 +45,7 @@ import subprocess
 import sys
 import time
 
-RECORD = struct.Struct("<BQQq")  # stream, value, global seq, virtual ns -- see seastar/src/core/sim.cc
+RECORD = struct.Struct("<BQQqQ")  # stream, value, global seq, virtual ns, free memory -- see seastar/src/core/sim.cc
 STREAMS = ["tasks", "preempt", "smp", "io", "timers", "fault", "user", "schedule", "net", "nemesis"]
 CHAOS_LEVELS = [0, 0.1, 0.25, 0.5, 0.75, 1]
 

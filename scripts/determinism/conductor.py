@@ -16,8 +16,15 @@ failing if any node does not end with the recorded decision hashes.
 
 Each --node gives one node's command line (the program and its
 arguments); node i is started with
-  --sim-mode deterministic --sim-seed S --sim-cluster F --sim-node i
-  --sim-nodes N --network-stack sim --sim-repro-out <run dir>/node-i.repro
+  --sim-cluster F --sim-node i --sim-nodes N --network-stack sim
+and the simulation settings in the environment: SEASTAR_SIM_REPRO names a
+repro file with the seed and parameters (node-i.k.in in the run directory,
+for incarnation k of the node) and SEASTAR_SIM_REPRO_OUT the repro file the
+node writes (node-i.k.repro).  So a replay runs exactly the same command
+lines, in the same directory (the original run is moved aside meanwhile),
+with only the contents of the input files differing: programs keep and log
+their command line and paths, and a different length would change their
+allocations, and with them the run.
 
 Example (an echo server and its client):
 
@@ -32,6 +39,7 @@ import json
 import os
 import pathlib
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -51,10 +59,10 @@ CRASH_EXIT = 77
 class Cluster:
     """The node processes of a run; restarts crashed nodes."""
 
-    def __init__(self, run_dir, nodes, sim_args_for, nemesis, ends_cluster=None):
+    def __init__(self, run_dir, nodes, write_input, nemesis, ends_cluster=None):
         self.run_dir = run_dir
         self.nodes = nodes
-        self.sim_args_for = sim_args_for  # (node, incarnation) -> args
+        self.write_input = write_input  # (node, incarnation, path)
         self.shared = run_dir / "cluster.state"
         self.shared.unlink(missing_ok=True)
         with open(self.shared, "wb") as f:
@@ -75,14 +83,18 @@ class Cluster:
     def launch(self, i):
         node_dir = self.run_dir / f"node-{i}"
         node_dir.mkdir(parents=True, exist_ok=True)
-        argv = shlex.split(self.nodes[i]) + self.sim_args_for(i, self.incarnation[i]) + [
+        k = self.incarnation[i]
+        repro_in = self.run_dir / f"node-{i}.{k}.in"
+        self.write_input(i, k, repro_in)
+        argv = shlex.split(self.nodes[i]) + [
             "--sim-cluster", str(self.shared), "--sim-node", str(i), "--sim-nodes", str(len(self.nodes)),
             "--network-stack", "sim"]
+        env = dict(self.env, SEASTAR_SIM_REPRO=str(repro_in),
+                   SEASTAR_SIM_REPRO_OUT=str(self.run_dir / f"node-{i}.{k}.repro"))
+        if i == self.ends_cluster:
+            env["SEASTAR_SIM_ENDS_CLUSTER"] = "1"
         log = open(node_dir / "output.txt", "ab")
         self.logs.append(log)
-        env = self.env
-        if i == self.ends_cluster:
-            env = dict(env, SEASTAR_SIM_ENDS_CLUSTER="1")
         self.procs[i] = subprocess.Popen(argv, cwd=node_dir, stdout=log, stderr=subprocess.STDOUT, env=env,
                                          start_new_session=True)
 
@@ -98,7 +110,12 @@ class Cluster:
                 if rc == CRASH_EXIT:
                     self.incarnation[i] += 1
                     restarts += 1
-                    self.launch(i)
+                    try:
+                        self.launch(i)
+                    except Exception as e:
+                        print(f"node {i}: cannot restart: {e}")
+                        codes[i] = "restart failed"
+                        self.kill()
                 elif rc is not None:
                     codes[i] = rc
                     if rc != 0:
@@ -123,13 +140,62 @@ class Cluster:
                 os.killpg(q.pid, signal.SIGKILL)
 
 
+def run_files(run_dir):
+    """Files in the run directory, relative to it."""
+    return sorted(str(p.relative_to(run_dir)) for p in run_dir.rglob("*") if p.is_file())
+
+
+def replay(args):
+    run_dir = pathlib.Path(args.replay).resolve()
+    manifest = json.loads((run_dir / "cluster.json").read_text())
+    if "inputs" not in manifest:
+        sys.exit(f"{run_dir}: recorded by an older conductor.py, which cannot replay it exactly")
+    orig = run_dir.with_name(run_dir.name + ".orig")
+    out = run_dir.with_name(run_dir.name + ".replay")
+    if orig.exists():
+        sys.exit(f"{orig} exists: an interrupted replay? Move it back to {run_dir} first")
+    shutil.rmtree(out, ignore_errors=True)
+    # Replay in the same directory as the original run, which waits aside.
+    run_dir.rename(orig)
+    try:
+        run_dir.mkdir()
+        for f in manifest["inputs"]:
+            (run_dir / f).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(orig / f, run_dir / f)
+
+        def write_input(i, k, path):
+            recorded = orig / f"node-{i}.{k}.repro"
+            if not recorded.exists():
+                raise RuntimeError(f"the original run has no {recorded.name}: node {i} restarted more often")
+            shutil.copyfile(recorded, path)
+
+        cluster = Cluster(run_dir, manifest["nodes"], write_input, manifest.get("nemesis", {}),
+                          manifest.get("ends_cluster"))
+        codes, restarts = cluster.wait(args.timeout)
+    finally:
+        if run_dir.exists():
+            run_dir.rename(out)
+        orig.rename(run_dir)
+    ok = all(c == 0 for c in codes) and restarts == manifest.get("restarts", 0)
+    if restarts != manifest.get("restarts", 0):
+        print(f"{restarts} restarts, the original run had {manifest.get('restarts', 0)}")
+    for i, c in enumerate(codes):
+        print(f"node {i}: exit {c}, output {out / f'node-{i}' / 'output.txt'}")
+    print("REPRODUCED" if ok else "FAILED")
+    return 0 if ok else 1
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--node", action="append", default=[], help="command line of a node (repeat per node)")
     parser.add_argument("--seed", type=int, default=None, help="cluster seed (default: random)")
     parser.add_argument("--chaos", type=float, default=0.5, help="chaos level (default: 0.5)")
+    parser.add_argument("--fault-probability", type=float, default=0.0,
+                        help="probability that a fault point fires (default: 0)")
     parser.add_argument("--run-dir", help="directory for node outputs and repro files")
-    parser.add_argument("--replay", help="run directory of an earlier run to reproduce")
+    parser.add_argument("--replay", metavar="RUN_DIR",
+                        help="run the cluster of an earlier run again, in the same directory, and check that it"
+                             " reproduces; the replay's outputs go to RUN_DIR.replay")
     parser.add_argument("--timeout", type=float, default=600, help="seconds before the cluster is killed")
     parser.add_argument("--nemesis", default="",
                         help="faults to inject, as key=value,... (interval_ms, partition, partition_min_ms,"
@@ -141,44 +207,33 @@ def main():
     args = parser.parse_args()
 
     if args.replay:
-        old = pathlib.Path(args.replay).resolve()
-        manifest = json.loads((old / "cluster.json").read_text())
-        nodes = manifest["nodes"]
-        nemesis = manifest.get("nemesis", {})
-        ends_cluster = manifest.get("ends_cluster")
-        run_dir = pathlib.Path(args.run_dir or f"{old}.replay").resolve()
-        run_dir.mkdir(parents=True, exist_ok=True)
-        def sim_args_for(i, k):
-            return ["--sim-repro", str(old / f"node-{i}.{k}.repro"), "--sim-repro-out", str(run_dir / f"node-{i}.{k}.repro")]
-    else:
-        if not args.node or not args.run_dir:
-            parser.error("give --node for every node and --run-dir, or --replay")
-        nodes = args.node
-        nemesis = dict(kv.split("=", 1) for kv in args.nemesis.split(",") if kv)
-        ends_cluster = args.ends_cluster
-        seed = args.seed if args.seed is not None else int.from_bytes(os.urandom(4), "little")
-        run_dir = pathlib.Path(args.run_dir).resolve()
-        run_dir.mkdir(parents=True, exist_ok=True)
-        (run_dir / "cluster.json").write_text(json.dumps({"nodes": nodes, "seed": seed, "chaos": args.chaos,
-                                                          "nemesis": nemesis, "ends_cluster": ends_cluster}, indent=2))
+        return replay(args)
+    if not args.node or not args.run_dir:
+        parser.error("give --node for every node and --run-dir, or --replay")
+    nodes = args.node
+    nemesis = dict(kv.split("=", 1) for kv in args.nemesis.split(",") if kv)
+    seed = args.seed if args.seed is not None else int.from_bytes(os.urandom(4), "little")
+    run_dir = pathlib.Path(args.run_dir).resolve()
+    run_dir.mkdir(parents=True, exist_ok=True)
+    manifest = {"nodes": nodes, "seed": seed, "chaos": args.chaos, "fault_probability": args.fault_probability,
+                "nemesis": nemesis, "ends_cluster": args.ends_cluster, "inputs": run_files(run_dir)}
+    (run_dir / "cluster.json").write_text(json.dumps(manifest, indent=2))
 
-        def sim_args_for(i, k):
-            return ["--sim-mode", "deterministic", "--sim-seed", str(seed), "--sim-chaos", str(args.chaos),
-                    "--sim-repro-out", str(run_dir / f"node-{i}.{k}.repro")]
-        print(f"cluster seed {seed}, chaos {args.chaos}, {len(nodes)} nodes, run dir {run_dir}")
+    def write_input(i, k, path):
+        path.write_text(f"# seastar sim run settings (see conductor.py)\nseed {seed}\nnode {i}\nnodes {len(nodes)}\n"
+                        f"chaos {args.chaos!r}\nfault-probability {args.fault_probability!r}\n")
 
-    cluster = Cluster(run_dir, nodes, sim_args_for, nemesis, ends_cluster)
+    print(f"cluster seed {seed}, chaos {args.chaos}, {len(nodes)} nodes, run dir {run_dir}")
+    cluster = Cluster(run_dir, nodes, write_input, nemesis, args.ends_cluster)
     codes, restarts = cluster.wait(args.timeout)
     ok = all(c == 0 for c in codes)
     if restarts:
         print(f"{restarts} node restarts after crashes")
     for i, c in enumerate(codes):
         print(f"node {i}: exit {c}, output {run_dir / f'node-{i}' / 'output.txt'}")
-    if not args.replay:
-        (run_dir / "cluster.json").write_text(json.dumps(
-            {"nodes": nodes, "seed": seed, "chaos": args.chaos, "nemesis": nemesis, "ends_cluster": ends_cluster, "exit": codes,
-             "restarts": restarts}, indent=2))
-    print("OK" if ok else "FAILED", f"(replay with: {sys.argv[0]} --replay {run_dir})" if not args.replay else "")
+    manifest.update({"exit": codes, "restarts": restarts})
+    (run_dir / "cluster.json").write_text(json.dumps(manifest, indent=2))
+    print("OK" if ok else "FAILED", f"(replay with: {sys.argv[0]} --replay {run_dir})")
     return 0 if ok else 1
 
 

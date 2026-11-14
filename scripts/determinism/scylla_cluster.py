@@ -29,7 +29,7 @@ import yaml
 HERE = pathlib.Path(__file__).resolve().parent
 
 
-def node_config(i, seeds, workdir):
+def node_config(i, seeds):
     addr = f"127.0.0.{i + 1}"
     return {
         "cluster_name": "sim",
@@ -49,7 +49,12 @@ def node_config(i, seeds, workdir):
         "auto_snapshot": False,
         "authenticator": "AllowAllAuthenticator",
         "authorizer": "AllowAllAuthorizer",
-        "workdir": str(workdir),
+        # Relative to the node's working directory (conductor.py runs each
+        # node in <run dir>/node-<i>), so a replay -- which reads this file
+        # but runs in a directory of its own -- starts from an empty data
+        # directory, as the original run did, and a node restarted after a
+        # crash finds its data again.
+        "workdir": "data",
         # A unix socket path in a deep run directory exceeds the length limit.
         "maintenance_socket": "ignore",
     }
@@ -85,10 +90,9 @@ def main():
              f" --abort-on-ebadf 1 --collectd 0 --max-task-backlog 1000"
     nodes = []
     for i in range(args.nodes):
-        workdir = run_dir / f"node-{i}" / "data"
-        workdir.mkdir(parents=True, exist_ok=True)
+        (run_dir / f"node-{i}").mkdir(parents=True, exist_ok=True)
         conf = run_dir / f"node-{i}" / "scylla.yaml"
-        conf.write_text(yaml.safe_dump(node_config(i, seeds, workdir)))
+        conf.write_text(yaml.safe_dump(node_config(i, seeds)))
         nodes.append(f"{scylla} --options-file {conf} {common} {args.node_args}")
     if not args.no_client:
         nodes.append(f"{scylla} perf-cql-raw --remote-host 127.0.0.1 --startup-delay {args.client_delay}"
