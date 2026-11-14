@@ -19,6 +19,7 @@
 #include <seastar/core/byteorder.hh>
 #include <seastar/core/future.hh>
 #include <seastar/core/sleep.hh>
+#include <seastar/core/with_timeout.hh>
 #include <seastar/core/seastar.hh>
 #include <seastar/core/reactor.hh>
 #include <seastar/core/temporary_buffer.hh>
@@ -355,7 +356,20 @@ public:
             _requests.erase(stream);
             throw;
         }
-        co_return co_await std::move(f);
+        // As a driver would: a request to a node that crashed or hangs must
+        // not hold up the workload (the server's own timeouts are shorter).
+        try {
+            co_return co_await seastar::with_timeout(std::chrono::steady_clock::now() + std::chrono::seconds(30), std::move(f));
+        } catch (seastar::timed_out_error&) {
+            // A late reply must not answer a later request on this stream:
+            // give up the connection.
+            _requests.erase(stream);
+            try {
+                _cs.shutdown_input();
+            } catch (...) {
+            }
+            throw std::runtime_error("client-side request timeout");
+        }
     }
 
     future<> startup() {
