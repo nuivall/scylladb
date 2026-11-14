@@ -28,8 +28,44 @@ import yaml
 
 HERE = pathlib.Path(__file__).resolve().parent
 
+# Error injections (utils/error_injection.hh) on paths a cluster under a
+# write workload runs, whose handlers throw -- not those that wait for a
+# message or abort.  Each fires on an entry with the given probability,
+# decided by the simulation (--sim-mode deterministic), so a run with
+# injections reproduces like any other.  Needs a build with error
+# injection (dev or debug).
+DEFAULT_INJECTIONS = [
+    "table_seal_active_memtable_start_op",
+    "table_seal_active_memtable_try_flush",
+    "table_seal_active_memtable_add_memtable",
+    "table_seal_active_memtable_reacquire_write_permit",
+    "fail_flush_separator_buffer",
+    "apply_new_states_fail",
+    "merge_endpoint_state_fail",
+    "raft_topology_barrier_fail",
+    "raft_topology_barrier_and_drain_fail_before",
+    "storage_proxy_query_failure",
+    "delete_atomically_after_prepare",
+    "delete_atomically_after_unlink",
+    "hinted_handoff_drain_fail",
+]
 
-def node_config(i, seeds):
+
+def parse_injections(spec, default_probability):
+    """name[:probability],... (or "default" for DEFAULT_INJECTIONS) as
+    error_injections_at_startup entries."""
+    out = []
+    for item in spec.split(","):
+        if not item:
+            continue
+        name, _, p = item.partition(":")
+        names = DEFAULT_INJECTIONS if name == "default" else [name]
+        for n in names:
+            out.append({"name": n, "probability": p or str(default_probability)})
+    return out
+
+
+def node_config(i, seeds, injections=()):
     addr = f"127.0.0.{i + 1}"
     return {
         "cluster_name": "sim",
@@ -57,6 +93,7 @@ def node_config(i, seeds):
         "workdir": "data",
         # A unix socket path in a deep run directory exceeds the length limit.
         "maintenance_socket": "ignore",
+        **({"error_injections_at_startup": list(injections)} if injections else {}),
     }
 
 
@@ -77,6 +114,11 @@ def main():
     parser.add_argument("--no-client", action="store_true", help="only boot the cluster")
     parser.add_argument("--node-args", default="", help="extra arguments for every scylla node")
     parser.add_argument("--nemesis", default="", help="faults to inject (see conductor.py --nemesis)")
+    parser.add_argument("--injections", default="",
+                        help="error injections to enable in every node, as name[:probability],...; \"default\""
+                             " stands for a set on common paths (see DEFAULT_INJECTIONS)")
+    parser.add_argument("--injection-probability", type=float, default=0.02,
+                        help="probability of injections given without one (default: %(default)s)")
     args = parser.parse_args()
 
     scylla = os.path.realpath(args.scylla)
@@ -92,7 +134,8 @@ def main():
     for i in range(args.nodes):
         (run_dir / f"node-{i}").mkdir(parents=True, exist_ok=True)
         conf = run_dir / f"node-{i}" / "scylla.yaml"
-        conf.write_text(yaml.safe_dump(node_config(i, seeds)))
+        conf.write_text(yaml.safe_dump(node_config(i, seeds, parse_injections(args.injections,
+                                                                                 args.injection_probability))))
         nodes.append(f"{scylla} --options-file {conf} {common} {args.node_args}")
     if not args.no_client:
         client_args = args.client_args
