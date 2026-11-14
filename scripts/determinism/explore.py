@@ -241,8 +241,12 @@ def classify(run_dir):
             return "fault-abort", manifest
         return "crash", manifest
     if manifest.get("failed") is not None:
-        if any(isinstance(c, int) and c > 0 for c in codes[:-1]):
-            # The client gave up with servers down.
+        isolated = any("Shutting down communications due to I/O errors" in
+                       (run_dir / f"node-{i}" / "output.txt").read_text(errors="replace")
+                       for i in range(len(codes) - 1))
+        if isolated or any(isinstance(c, int) and c > 0 for c in codes[:-1]):
+            # The client gave up with servers down: exited, or cut off
+            # after an injected disk fault "until operator intervention".
             return "inconclusive", manifest
         return "failed", manifest
     return "ok", manifest

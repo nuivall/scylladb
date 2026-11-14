@@ -38,6 +38,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import signal
@@ -243,12 +244,20 @@ def replay(args):
 
 def comparable_output(path):
     """A node's output without what legitimately differs between a run and
-    its replay: the pid, and backtrace addresses (ASLR)."""
+    its replay: the pid, backtrace addresses (ASLR), and the hardware
+    counters perf tools report (instructions and cycles per operation)."""
     keep = []
+    skip = 0
     for line in path.read_text(errors="replace").splitlines():
+        if skip:
+            skip -= 1
+            continue
+        if line.strip() in ("instructions_per_op:", "cpu_cycles_per_op:"):
+            skip = 3  # mean, median, maximum lines
+            continue
         if line.startswith("pid: ") or "Backtrace:" in line or line.lstrip().startswith("0x"):
             continue
-        keep.append(line)
+        keep.append(re.sub(r"\s*[\d.]+ (insns|cycles)/op", r" # \1/op", line))
     return keep
 
 
