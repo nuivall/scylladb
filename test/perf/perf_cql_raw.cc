@@ -31,6 +31,7 @@
 #include <seastar/core/lowres_clock.hh>
 #include <seastar/util/defer.hh>
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <seastar/util/log.hh>
 #include <signal.h>
 
@@ -47,7 +48,9 @@
 #include <cstring>
 #include <optional>
 #include <unordered_map>
+#include <set>
 #include <stack>
+#include <ranges>
 
 namespace perf {
 using namespace seastar;
@@ -99,6 +102,10 @@ struct raw_cql_test_config {
     // Register workload: plain writes carry a client timestamp that grows
     // with the value, so that skewed coordinator clocks cannot reorder them.
     bool client_timestamps = false;
+    // Mixed workload: concurrent workers (0: 3 to 6, decided), and the
+    // weights of its operations.
+    unsigned workers = 0;
+    std::string mix;
 };
 
 } // namespace perf
@@ -136,18 +143,30 @@ struct frame_builder {
 
     frame_builder(int16_t stream) : stream_id(stream), body(initial_capacity) {}
 
+    // Makes room for n more bytes.
+    void reserve(size_t n) {
+        if (pos + n > body.size()) {
+            temporary_buffer<char> bigger(std::max(body.size() * 2, pos + n));
+            std::memcpy(bigger.get_write(), body.get(), pos);
+            body = std::move(bigger);
+        }
+    }
     void write_int(int32_t v) {
+        reserve(4);
         write_be<int32_t>(body.get_write() + pos, v);
         pos += 4;
     }
     void write_short(uint16_t v) {
+        reserve(2);
         write_be<uint16_t>(body.get_write() + pos, v);
         pos += 2;
     }
     void write_byte(char c) {
+        reserve(1);
         body.get_write()[pos++] = c;
     }
     void write_raw(const char* data, size_t len) {
+        reserve(len);
         std::memcpy(body.get_write() + pos, data, len);
         pos += len;
     }
@@ -677,7 +696,12 @@ static std::unique_ptr<raw_cql_connection> make_connection(connected_socket cs, 
     sstring username = cfg.create_non_superuser ? sstring(non_superuser_name) : sstring(cfg.username);
     sstring password = cfg.create_non_superuser ? sstring(non_superuser_password) : sstring(cfg.password);
     auto c = std::make_unique<raw_cql_connection>(std::move(cs), username, password, cfg.use_prepared, cfg.consistency);
-    c->set_registers(cfg.workload == "register", cfg.lwt, cfg.client_timestamps);
+    const bool mixed = cfg.workload == "mixed";
+    const bool strong = cfg.keyspace_options.find("consistency") != std::string::npos;
+    // The mixed workload's plain writes and deletes carry client timestamps
+    // that grow with the version: a delete and the next write must not tie.
+    c->set_registers(cfg.workload == "register" || mixed, cfg.lwt,
+            cfg.client_timestamps || (mixed && !cfg.lwt && !strong));
     return c;
 }
 
@@ -722,7 +746,7 @@ static void check_register(const raw_cql_test_config& cfg, uint64_t idx, const r
 }
 
 static future<> do_register_op(raw_cql_connection& c, const raw_cql_test_config& cfg) {
-    const uint64_t shards = smp::count, shard = this_shard_id();
+    const uint64_t shards = this_smp_shard_count(), shard = this_shard_id();
     const uint64_t total = registers.size();
     if (total <= shard) {
         co_return;
@@ -1119,6 +1143,490 @@ static void verify_population(const raw_cql_test_config& cfg) {
     }
 }
 
+
+// ---- The mixed workload -----------------------------------------------------
+//
+// Realistic traffic for a simulated cluster: a few concurrent workers (3 to 6),
+// each on its own connection to a random coordinator, pausing a decided time
+// between operations, so that requests are always in flight, at different
+// stages.  Each operation and key is drawn from the simulation's decisions
+// (utils::random_seed() seeds the engine), so mutating those decisions
+// mutates the API traffic too, as Zest mutates the bytes a generator draws.
+//
+// Every operation has an oracle that holds under concurrency, faults and
+// timeouts.  Each partition of ks.cf0 is a register owned by one worker,
+// which writes it with increasing versions (a version is either a value or a
+// delete); any worker may read any register.  A read must return a version
+// at least the last one acknowledged before it started, and at most the last
+// one attempted before it ended; a missing row (or, with LWT, a null value)
+// must be a delete among those.  Counters: a read is between the sums of the
+// acknowledged and of the attempted increments.
+
+struct mixed_key {
+    uint64_t attempted = 0;
+    uint64_t acked = 0;
+    std::set<uint64_t> deletes;
+};
+
+struct mixed_counter {
+    int64_t attempted = 0;
+    int64_t acked = 0;
+};
+
+// What a read of a register returned.
+struct mixed_observed {
+    enum { missing, null, value } kind;
+    uint64_t version = 0;
+};
+
+static std::string_view observed_kind(const mixed_observed& o) {
+    return o.kind == mixed_observed::missing ? "no row" : o.kind == mixed_observed::null ? "null" : "a value";
+}
+
+static std::vector<std::vector<std::optional<sstring>>> parse_rows(const temporary_buffer<char>& payload, unsigned columns) {
+    std::vector<std::vector<std::optional<sstring>>> rows;
+    auto off = raw_cql_connection::rows_count_offset(payload);
+    if (!off) {
+        throw std::runtime_error("not a ROWS result");
+    }
+    const char* p = payload.get();
+    auto n = read_be<int32_t>(p + off);
+    off += 4;
+    for (int32_t r = 0; r < n; ++r) {
+        auto& row = rows.emplace_back();
+        for (unsigned c = 0; c < columns; ++c) {
+            if (payload.size() < off + 4) {
+                throw std::runtime_error("short row");
+            }
+            auto len = read_be<int32_t>(p + off);
+            off += 4;
+            if (len < 0) {
+                row.emplace_back(std::nullopt);
+            } else {
+                if (payload.size() < off + len) {
+                    throw std::runtime_error("short cell");
+                }
+                row.emplace_back(sstring(p + off, len));
+                off += len;
+            }
+        }
+    }
+    return rows;
+}
+
+static mixed_observed observe(const std::optional<sstring>& c0) {
+    if (!c0) {
+        return {mixed_observed::null};
+    }
+    // The population's value is not a version: version 0.
+    return {mixed_observed::value, c0->size() == 8 ? read_be<uint64_t>(c0->data()) : 0};
+}
+
+static bool lwt_applied(const temporary_buffer<char>& payload) {
+    auto off = raw_cql_connection::rows_count_offset(payload);
+    if (!off || read_be<int32_t>(payload.get() + off) < 1 || payload.size() < off + 9) {
+        throw std::runtime_error("LWT: no [applied] in the result");
+    }
+    return read_be<int32_t>(payload.get() + off + 4) == 1 && payload[off + 8] != 0;
+}
+
+class mixed_workload {
+    const raw_cql_test_config& _cfg;
+    const bool _lwt;
+    const bool _strong;
+    const bool _plain;
+    unsigned _workers = 0;
+    std::vector<mixed_key> _keys;
+    std::vector<mixed_counter> _counters;
+    bool _counters_on = true;
+    unsigned _schema_changes = 0;
+    std::chrono::steady_clock::time_point _deadline;
+    // Operation weights, in the order of op.
+    enum op { write, read, del, batch, scan, counter_write, counter_read, schema, op_count };
+    // Per mille: schema changes are rare.
+    std::array<unsigned, op_count> _weights = {350, 300, 50, 80, 70, 60, 40, 1};
+    std::array<uint64_t, op_count> _done{};
+    uint64_t _errors = 0;
+    uint64_t _acks = 0;
+    uint64_t _checks = 0;
+
+    struct conn {
+        std::unique_ptr<raw_cql_connection> c;
+        sstring read, del, scan, counter_write, counter_read;
+    };
+
+public:
+    explicit mixed_workload(const raw_cql_test_config& cfg)
+        : _cfg(cfg)
+        , _lwt(cfg.lwt)
+        , _strong(cfg.keyspace_options.find("consistency") != std::string::npos)
+        , _plain(!_lwt && !_strong)
+        , _keys(cfg.partitions)
+        , _counters(64) {
+        if (!cfg.mix.empty()) {
+            static const char* names[] = {"write", "read", "delete", "batch", "scan", "counter_write", "counter_read", "schema"};
+            std::vector<std::string> items;
+            boost::split(items, cfg.mix, boost::is_any_of(","));
+            for (auto& item : items) {
+                auto eq = item.find('=');
+                auto it = std::find(std::begin(names), std::end(names), item.substr(0, eq));
+                if (eq == std::string::npos || it == std::end(names)) {
+                    throw std::invalid_argument(fmt::format("bad --mix item {}", item));
+                }
+                _weights[it - std::begin(names)] = std::stoul(item.substr(eq + 1));
+            }
+        }
+        if (!_plain) {
+            // Conditional batches must be single-partition; strongly
+            // consistent tables take no client timestamps.
+            _weights[batch] = 0;
+        }
+        if (_strong) {
+            _weights[scan] = 0;
+        }
+    }
+
+    future<> run() {
+        _workers = _cfg.workers ? _cfg.workers : 3 + tests::random::get_int<unsigned>(3);
+        co_await setup();
+        _deadline = std::chrono::steady_clock::now() + std::chrono::seconds(_cfg.duration_in_seconds);
+        co_await parallel_for_each(std::views::iota(0u, _workers), [this] (unsigned w) {
+            return worker(w);
+        });
+        report();
+        co_await verify();
+    }
+
+private:
+    future<conn> connect_one() {
+        auto cs = co_await connect(pick_coordinator(_cfg));
+        conn k{make_connection(std::move(cs), _cfg)};
+        std::exception_ptr ep;
+        try {
+            co_await k.c->startup();
+            co_await k.c->prepare_statements(_cfg.tables);
+            k.read = co_await k.c->prepare_query("SELECT c0 FROM ks.cf0 WHERE pk = ?");
+            k.del = co_await k.c->prepare_query(_lwt ? "UPDATE ks.cf0 SET c0 = null WHERE pk = ? IF EXISTS"
+                    : _plain ? "DELETE FROM ks.cf0 USING TIMESTAMP ? WHERE pk = ?" : "DELETE FROM ks.cf0 WHERE pk = ?");
+            if (_weights[scan]) {
+                k.scan = co_await k.c->prepare_query("SELECT pk, c0 FROM ks.cf0 WHERE token(pk) >= ? LIMIT ?");
+            }
+            if (_counters_on) {
+                k.counter_write = co_await k.c->prepare_query("UPDATE ks.counters SET c = c + ? WHERE pk = ?");
+                k.counter_read = co_await k.c->prepare_query("SELECT c FROM ks.counters WHERE pk = ?");
+            }
+        } catch (...) {
+            ep = std::current_exception();
+        }
+        if (ep) {
+            co_await k.c->stop();
+            std::rethrow_exception(ep);
+        }
+        co_return k;
+    }
+
+    future<> setup() {
+        for (int attempt = 0;; ++attempt) {
+            try {
+                auto k = co_await connect_one_basic();
+                std::exception_ptr ep;
+                try {
+                    co_await k->query_simple("CREATE TABLE IF NOT EXISTS ks.counters (pk blob PRIMARY KEY, c counter)");
+                } catch (...) {
+                    ep = std::current_exception();
+                }
+                co_await k->stop();
+                if (ep) {
+                    // E.g. not on strongly consistent tables.
+                    fmt::print("Mixed: no counters: {}\n", ep);
+                    _counters_on = false;
+                    _weights[counter_write] = _weights[counter_read] = 0;
+                }
+                co_return;
+            } catch (...) {
+                if (attempt > 600) {
+                    throw;
+                }
+            }
+            co_await sleep(std::chrono::milliseconds(100));
+        }
+    }
+
+    future<std::unique_ptr<raw_cql_connection>> connect_one_basic() {
+        auto cs = co_await connect(pick_coordinator(_cfg));
+        auto c = make_connection(std::move(cs), _cfg);
+        std::exception_ptr ep;
+        try {
+            co_await c->startup();
+        } catch (...) {
+            ep = std::current_exception();
+        }
+        if (ep) {
+            co_await c->stop();
+            std::rethrow_exception(ep);
+        }
+        co_return c;
+    }
+
+    op pick() {
+        unsigned total = 0;
+        for (auto w : _weights) {
+            total += w;
+        }
+        auto r = tests::random::get_int<unsigned>(total - 1);
+        for (unsigned i = 0; i < op_count; ++i) {
+            if (r < _weights[i]) {
+                return op(i);
+            }
+            r -= _weights[i];
+        }
+        return write;
+    }
+
+    // A register this worker owns (partition % workers == worker).
+    uint64_t own_key(unsigned w) {
+        auto n = (_keys.size() - w + _workers - 1) / _workers;
+        return w + _workers * tests::random::get_int<uint64_t>(n - 1);
+    }
+
+    std::optional<int64_t> client_ts(uint64_t version) const {
+        return _plain ? std::optional<int64_t>((int64_t(1) << 52) + int64_t(version)) : std::nullopt;
+    }
+
+    void check(uint64_t idx, const mixed_observed& o, uint64_t lo, uint64_t hi, std::string_view when) {
+        auto& k = _keys[idx];
+        ++_checks;
+        bool ok;
+        if (o.kind == mixed_observed::value) {
+            ok = lo <= o.version && o.version <= hi && !k.deletes.contains(o.version);
+        } else {
+            auto it = k.deletes.lower_bound(lo);
+            ok = it != k.deletes.end() && *it <= hi;
+        }
+        if (!ok) {
+            ++stale_reads;
+            fmt::print(std::cerr, "STALE READ: table 0 partition {} {}: read {} {}, acknowledged {}, attempted {}, deletes {}\n",
+                    idx, when, observed_kind(o), o.version, lo, hi, k.deletes);
+        }
+    }
+
+    future<mixed_observed> read_key(conn& k, uint64_t idx) {
+        auto payload = co_await k.c->execute_prepared_values(k.read, {make_key(idx)},
+                _lwt ? std::optional<uint16_t>(0x0008) : std::nullopt);
+        auto rows = parse_rows(payload, 1);
+        co_return rows.empty() ? mixed_observed{mixed_observed::missing} : observe(rows[0][0]);
+    }
+
+    future<> do_op(conn& k, unsigned w, op o) {
+        switch (o) {
+        case write: {
+            auto idx = own_key(w);
+            auto& key = _keys[idx];
+            auto v = ++key.attempted;
+            if (co_await k.c->write_register(0, idx, v)) {
+                key.acked = v;
+                ++_acks;
+            }
+            break;
+        }
+        case del: {
+            auto idx = own_key(w);
+            auto& key = _keys[idx];
+            auto v = ++key.attempted;
+            key.deletes.insert(v);
+            if (_lwt) {
+                if (!lwt_applied(co_await k.c->execute_prepared_values(k.del, {make_key(idx)}))) {
+                    break;
+                }
+            } else if (_plain) {
+                co_await k.c->execute_prepared_values(k.del, {make_key(*client_ts(v)), make_key(idx)});
+            } else {
+                co_await k.c->execute_prepared_values(k.del, {make_key(idx)});
+            }
+            key.acked = v;
+            ++_acks;
+            break;
+        }
+        case batch: {
+            // Two of this worker's registers in one batch.
+            auto a = own_key(w), b = own_key(w);
+            if (a == b) {
+                co_return co_await do_op(k, w, write);
+            }
+            auto va = ++_keys[a].attempted, vb = ++_keys[b].attempted;
+            co_await k.c->query_simple(fmt::format("BEGIN {}BATCH "
+                    "INSERT INTO ks.cf0 (pk, c0) VALUES (0x{}, 0x{}) USING TIMESTAMP {}; "
+                    "INSERT INTO ks.cf0 (pk, c0) VALUES (0x{}, 0x{}) USING TIMESTAMP {}; APPLY BATCH",
+                    tests::random::get_int<unsigned>(1) ? "" : "UNLOGGED ",
+                    to_hex(make_key(a)), to_hex(make_key(va)), *client_ts(va),
+                    to_hex(make_key(b)), to_hex(make_key(vb)), *client_ts(vb)));
+            _keys[a].acked = va;
+            _keys[b].acked = vb;
+            _acks += 2;
+            break;
+        }
+        case read: {
+            auto idx = tests::random::get_int<uint64_t>(_keys.size() - 1);
+            auto lo = _keys[idx].acked;
+            auto obs = co_await read_key(k, idx);
+            check(idx, obs, lo, _keys[idx].attempted, "in a read");
+            break;
+        }
+        case scan: {
+            std::vector<uint64_t> lo(_keys.size());
+            for (size_t i = 0; i < _keys.size(); ++i) {
+                lo[i] = _keys[i].acked;
+            }
+            int64_t token = int64_t(tests::random::get_int<uint64_t>(std::numeric_limits<uint64_t>::max()));
+            int32_t limit = 1 + tests::random::get_int<int32_t>(49);
+            sstring tok(sstring::initialized_later(), 8), lim(sstring::initialized_later(), 4);
+            write_be<int64_t>(tok.begin(), token);
+            write_be<int32_t>(lim.begin(), limit);
+            auto rows = parse_rows(co_await k.c->execute_prepared_values(k.scan, {tok, lim}), 2);
+            for (auto& row : rows) {
+                if (!row[0] || row[0]->size() != 8) {
+                    continue;
+                }
+                auto idx = read_be<uint64_t>(row[0]->data());
+                if (idx < _keys.size()) {
+                    check(idx, observe(row[1]), lo[idx], _keys[idx].attempted, "in a range scan");
+                }
+            }
+            break;
+        }
+        case counter_write: {
+            auto n = (_counters.size() - w + _workers - 1) / _workers;
+            auto idx = w + _workers * tests::random::get_int<uint64_t>(n - 1);
+            int64_t delta = 1 + tests::random::get_int<int64_t>(4);
+            _counters[idx].attempted += delta;
+            sstring d(sstring::initialized_later(), 8);
+            write_be<int64_t>(d.begin(), delta);
+            co_await k.c->execute_prepared_values(k.counter_write, {d, make_key(idx)}, std::optional<uint16_t>(0x0004));
+            _counters[idx].acked += delta;
+            break;
+        }
+        case counter_read: {
+            auto idx = tests::random::get_int<uint64_t>(_counters.size() - 1);
+            auto lo = _counters[idx].acked;
+            auto rows = parse_rows(co_await k.c->execute_prepared_values(k.counter_read, {make_key(idx)},
+                    std::optional<uint16_t>(0x0004)), 1);
+            int64_t v = rows.empty() || !rows[0][0] || rows[0][0]->size() != 8 ? 0 : read_be<int64_t>(rows[0][0]->data());
+            auto hi = _counters[idx].attempted;
+            ++_checks;
+            if (v < lo || v > hi) {
+                ++stale_reads;
+                fmt::print(std::cerr, "STALE READ: counter {}: read {}, acknowledged sum {}, attempted sum {}\n", idx, v, lo, hi);
+            }
+            break;
+        }
+        case schema:
+            // A schema change under traffic.
+            co_await k.c->query_simple(fmt::format("ALTER TABLE ks.cf0 ADD x{} blob", _schema_changes++));
+            break;
+        case op_count:
+            break;
+        }
+    }
+
+    future<> worker(unsigned w) {
+        std::optional<conn> k;
+        while (std::chrono::steady_clock::now() < _deadline) {
+            if (!k) {
+                bool failed = false;
+                try {
+                    k = co_await connect_one();
+                } catch (...) {
+                    failed = true;
+                }
+                if (failed) {
+                    ++_errors;
+                    co_await sleep(std::chrono::milliseconds(50 + tests::random::get_int<unsigned>(50)));
+                    continue;
+                }
+            }
+            auto o = pick();
+            std::exception_ptr ep;
+            try {
+                co_await do_op(*k, w, o);
+                ++_done[o];
+            } catch (...) {
+                ep = std::current_exception();
+            }
+            if (ep) {
+                // The connection may be broken: start over on another one.
+                ++_errors;
+                co_await k->c->stop();
+                k.reset();
+                co_await sleep(std::chrono::milliseconds(20 + tests::random::get_int<unsigned>(80)));
+                continue;
+            }
+            // A decided pause, so that the workers drift apart.
+            co_await sleep(std::chrono::microseconds(tests::random::get_int<unsigned>(3000)));
+        }
+        if (k) {
+            co_await k->c->stop();
+        }
+    }
+
+    void report() {
+        fmt::print("Mixed: {} workers; writes {}, reads {}, deletes {}, batches {}, scans {}, counter writes {},"
+                " counter reads {}, schema changes {}; {} errors\n", _workers, _done[write], _done[read], _done[del],
+                _done[batch], _done[scan], _done[counter_write], _done[counter_read], _done[schema], _errors);
+        fmt::print("Register: {} writes acknowledged, {} reads checked during the workload\n", _acks, _checks);
+    }
+
+    // Reads every register and counter at the end.
+    future<> verify() {
+        uint64_t next = 0, failures = 0, missing = 0;
+        size_t next_counter = 0;
+        while (next < _keys.size() || (_counters_on && next_counter < _counters.size())) {
+            std::optional<conn> k;
+            try {
+                k = co_await connect_one();
+                for (; next < _keys.size(); ++next) {
+                    auto& key = _keys[next];
+                    auto obs = co_await read_key(*k, next);
+                    if (obs.kind != mixed_observed::value && key.deletes.empty()) {
+                        ++missing;
+                        fmt::print(std::cerr, "DATA LOSS: table 0 partition {} is missing (acknowledged version {})\n", next, key.acked);
+                    } else {
+                        check(next, obs, key.acked, key.attempted, "at the end");
+                    }
+                }
+                for (; _counters_on && next_counter < _counters.size(); ++next_counter) {
+                    auto& c = _counters[next_counter];
+                    auto rows = parse_rows(co_await k->c->execute_prepared_values(k->counter_read, {make_key(next_counter)},
+                            std::optional<uint16_t>(0x0004)), 1);
+                    int64_t v = rows.empty() || !rows[0][0] || rows[0][0]->size() != 8 ? 0 : read_be<int64_t>(rows[0][0]->data());
+                    ++_checks;
+                    if (v < c.acked || v > c.attempted) {
+                        ++stale_reads;
+                        fmt::print(std::cerr, "STALE READ: counter {} at the end: read {}, acknowledged sum {}, attempted sum {}\n",
+                                next_counter, v, c.acked, c.attempted);
+                    }
+                }
+            } catch (...) {
+                if (++failures > 10000) {
+                    throw std::runtime_error("verify phase: too many failures");
+                }
+            }
+            if (k) {
+                co_await k->c->stop();
+            }
+            if (next < _keys.size() || (_counters_on && next_counter < _counters.size())) {
+                co_await sleep(std::chrono::milliseconds(100));
+            }
+        }
+        fmt::print("Verified {} partitions: {} missing ({} failed reads retried)\n", _keys.size(), missing, failures);
+        if (missing) {
+            throw std::runtime_error(fmt::format("DATA LOSS: {} acknowledged partitions are missing", missing));
+        }
+        if (stale_reads) {
+            throw std::runtime_error(fmt::format("STALE READ: {} reads returned a value never written last", stale_reads.load()));
+        }
+    }
+};
+
 static void workload_main(const raw_cql_test_config& cfg, sharded<abort_source>* as) {
     fmt::print("Running test with config: {}\n", cfg);
     auto cleanup = defer([] noexcept {
@@ -1162,6 +1670,11 @@ static void workload_main(const raw_cql_test_config& cfg, sharded<abort_source>*
         }
     }
     auto topology = run_topology_ops(cfg);
+    if (cfg.workload == "mixed") {
+        mixed_workload(cfg).run().get();
+        topology.get();
+        return;
+    }
     auto results = time_parallel([cfg, as] () -> future<> {
         as->local().check();
         if (cfg.connection_per_request || cfg.workload == "connect") {
@@ -1218,7 +1731,7 @@ std::function<int(int, char**)> perf_cql_raw(std::function<int(int, char**)> scy
         raw_cql_test_config c;
         bpo::options_description opts_desc;
         opts_desc.add_options()
-            ("workload", bpo::value<std::string>()->default_value("read"), "workload type: read|write|register|connect (register: see register_state)")
+            ("workload", bpo::value<std::string>()->default_value("read"), "workload type: read|write|register|mixed|connect (register: see register_state; mixed: see mixed_workload)")
             ("partitions", bpo::value<unsigned>()->default_value(10000), "number of partitions")
             ("tables", bpo::value<unsigned>()->default_value(1), "number of tables")
             ("duration", bpo::value<unsigned>()->default_value(5), "test duration seconds")
@@ -1240,6 +1753,8 @@ std::function<int(int, char**)> perf_cql_raw(std::function<int(int, char**)> scy
             ("topology", bpo::value<std::string>()->default_value(""), "topology operations during the workload, as seconds:operation:host,... (operations: decommission)")
             ("keyspace-options", bpo::value<std::string>()->default_value(""), "appended to CREATE KEYSPACE, e.g. \"AND consistency = 'global'\"")
             ("lwt", bpo::value<bool>()->default_value(false), "register workload: write with LWT (UPDATE ... IF EXISTS) and read at SERIAL")
+            ("workers", bpo::value<unsigned>()->default_value(0), "mixed workload: concurrent workers (0: 3 to 6, decided)")
+            ("mix", bpo::value<std::string>()->default_value(""), "mixed workload: operation weights, as op=weight,... (write, read, delete, batch, scan, counter_write, counter_read, schema)")
             ("client-timestamps", bpo::value<bool>()->default_value(false), "register workload: plain writes carry client timestamps, increasing per register (for skewed server clocks)")
             ("coordinators", bpo::value<std::string>()->default_value(""), "with --remote-host, comma-separated hosts to send data operations to, one picked at random per connection (default: the remote host)");
         bpo::variables_map vm;
@@ -1265,6 +1780,8 @@ std::function<int(int, char**)> perf_cql_raw(std::function<int(int, char**)> scy
         c.keyspace_options = vm["keyspace-options"].as<std::string>();
         c.lwt = vm["lwt"].as<bool>();
         c.client_timestamps = vm["client-timestamps"].as<bool>();
+        c.workers = vm["workers"].as<unsigned>();
+        c.mix = vm["mix"].as<std::string>();
         if (auto ops = vm["topology"].as<std::string>(); !ops.empty()) {
             std::vector<std::string> items;
             boost::split(items, ops, boost::is_any_of(","));
@@ -1301,10 +1818,10 @@ std::function<int(int, char**)> perf_cql_raw(std::function<int(int, char**)> scy
             std::cerr << "--create-non-superuser requires both --username and --password" << std::endl;
             return 1;
         }
-        if (c.workload != "read" && c.workload != "write" && c.workload != "register" && c.workload != "connect") {
+        if (c.workload != "read" && c.workload != "write" && c.workload != "register" && c.workload != "mixed" && c.workload != "connect") {
             std::cerr << "Unknown workload: " << c.workload << "\n"; return 1;
         }
-        if (c.workload == "register" && !c.use_prepared) {
+        if ((c.workload == "register" || c.workload == "mixed") && !c.use_prepared) {
             std::cerr << "--workload register needs --use-prepared 1\n";
             return 1;
         }

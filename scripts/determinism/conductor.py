@@ -35,6 +35,7 @@ Example (an echo server and its client):
 """
 
 import argparse
+import ctypes
 import json
 import os
 import pathlib
@@ -104,7 +105,7 @@ class Cluster:
         log = open(node_dir / "output.txt", "ab")
         self.logs.append(log)
         self.procs[i] = subprocess.Popen(argv, cwd=node_dir, stdout=log, stderr=subprocess.STDOUT, env=env,
-                                         start_new_session=True)
+                                         start_new_session=True, preexec_fn=no_aslr)
 
     def wait(self, timeout):
         """Returns the exit codes, the number of restarts, and the node whose
@@ -172,6 +173,21 @@ class Cluster:
                 os.killpg(q.pid, signal.SIGKILL)
 
 
+ADDR_NO_RANDOMIZE = 0x0040000
+
+
+def no_aslr():
+    """Runs in the child before exec: no address space randomization.  Some
+    behaviour depends on addresses -- abseil's hash maps seed their hash with
+    the address of a global, so iterating over one (e.g. the tables in
+    schema_applier) goes in a different order in every process -- so a run
+    and its replay must have the same layout."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    persona = libc.personality(0xffffffff)
+    if persona == -1 or libc.personality(persona | ADDR_NO_RANDOMIZE) == -1:
+        raise OSError(ctypes.get_errno(), "personality(ADDR_NO_RANDOMIZE) failed")
+
+
 def run_files(run_dir):
     """Files in the run directory, relative to it."""
     return sorted(str(p.relative_to(run_dir)) for p in run_dir.rglob("*") if p.is_file())
@@ -225,8 +241,12 @@ def replay(args):
         print(f"node {i}: exit {c}, output {out / f'node-{i}' / 'output.txt'}")
     orig_failed = manifest.get("failed")
     if orig_failed is None:
-        # Every node checked its decision hashes against the recorded ones.
-        ok = all(c == 0 for c in codes) and restarts == manifest.get("restarts", 0)
+        # Every node checked its decision hashes against the recorded ones (a
+        # node that does not reproduce aborts), and ended as recorded: a node
+        # may exit with an error, or abort on purpose, and the run go on.
+        ok = codes == manifest["exit"] and restarts == manifest.get("restarts", 0)
+        if codes != manifest["exit"]:
+            print(f"exit codes {codes}, the original run had {manifest['exit']}")
         if restarts != manifest.get("restarts", 0):
             print(f"{restarts} restarts, the original run had {manifest.get('restarts', 0)}")
     else:

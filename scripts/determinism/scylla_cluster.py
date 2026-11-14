@@ -115,9 +115,12 @@ def main():
     parser.add_argument("--timeout", type=float, default=3600)
     parser.add_argument("--client-delay", type=int, default=60,
                         help="virtual seconds the client waits for the cluster to boot")
-    parser.add_argument("--client-workload", default="write", choices=["write", "register"],
+    parser.add_argument("--client-workload", default="mixed", choices=["write", "register", "mixed"],
                         help="write: overwrite random partitions, check that none is lost; register: also check"
-                             " that reads return the last acknowledged values (default: %(default)s)")
+                             " that reads return the last acknowledged values; mixed: 3 to 6 concurrent workers"
+                             " doing writes, reads, deletes, batches, range scans, counters and schema changes,"
+                             " each checked (see mixed_workload in test/perf/perf_cql_raw.cc)"
+                             " (default: %(default)s)")
     parser.add_argument("--client-args", default="--partitions 1000"
                         " --connections-per-shard 2 --concurrency-per-shard 4 --use-prepared 1"
                         " --replication-factor 3 --consistency quorum --verify 1",

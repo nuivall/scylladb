@@ -73,10 +73,11 @@ def random_config(rng, args):
         if rng.random() < 0.3:
             plan += [f"clock_skew_ms={rng.choice([10, 100, 1000])}"]
         cfg["nemesis"] = ",".join(plan)
-    cfg["workload"] = rng.choice(["write", "register"])
+    # Mostly realistic traffic (see mixed_workload in perf_cql_raw.cc).
+    cfg["workload"] = rng.choice(["mixed", "mixed", "mixed", "register", "write"])
     # Long enough for several nemesis ticks: the nemesis starts with the client.
     cfg["client_seconds"] = rng.choice([30, 60, 120]) if "nemesis" in cfg else rng.choice([0, 30])
-    if cfg["workload"] == "register":
+    if cfg["workload"] in ("register", "mixed"):
         cfg["consistency"] = rng.choice(["quorum", "quorum", "lwt", "strong"])
     if cfg["client_seconds"]:
         # Topology changes during the workload.
@@ -226,7 +227,7 @@ def mutate(parent, rng, args):
         if key == "joiners":
             child.pop("join_at", None)
     # Keep it coherent.
-    if child["workload"] != "register":
+    if child["workload"] not in ("register", "mixed"):
         child.pop("consistency", None)
     elif "consistency" not in child:
         child["consistency"] = "quorum"
