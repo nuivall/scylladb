@@ -66,9 +66,9 @@ def random_config(rng, args):
         if points:
             plan += ["faults=default", f"fault_probability={rng.choice([0.005, 0.02, 0.05, 0.1])}"]
         if rng.random() < 0.25:
-            plan += [f"disk_error={rng.choice([0.0001, 0.001])}"]
+            plan += [f"disk_error={rng.choice([0.02, 0.05, 0.1])}"]
         if rng.random() < 0.15:
-            plan += [f"disk_full={rng.choice([0.0001, 0.001])}"]
+            plan += [f"disk_full={rng.choice([0.02, 0.05, 0.1])}"]
         if rng.random() < 0.3:
             plan += [f"clock_skew_ms={rng.choice([10, 100, 1000])}"]
         cfg["nemesis"] = ",".join(plan)
@@ -205,6 +205,11 @@ def mutate(parent, rng, args):
     return child
 
 
+# What the injected faults throw: storage I/O errors, and the fault
+# points' exceptions (see DEFAULT_FAULT_POINTS in scylla_cluster.py).
+INJECTED_ERROR = re.compile(r"storage_io_error|Input/output error|No space left|[Ii]nject|bad_alloc")
+
+
 def classify(run_dir):
     manifest = json.loads((run_dir / "cluster.json").read_text())
     codes = manifest.get("exit", [])
@@ -219,7 +224,26 @@ def classify(run_dir):
         return "inconclusive", manifest
     if any(c == "timeout" for c in codes):
         return "hang", manifest
+    # A server killed by a signal crashed (an abort on an internal error or
+    # an assertion, a segfault): a bug, whatever the faults.  One that
+    # exited with an error code reacted to the faults (e.g. it cannot start
+    # on a failing disk); the client's oracles judge the data.
+    failed = manifest.get("failed")
+    if failed is not None and failed < len(codes) - 1 and isinstance(codes[failed], int) and codes[failed] < 0:
+        lines = (run_dir / f"node-{failed}" / "output.txt").read_text(errors="replace").splitlines()
+        abort = next((k for k in range(len(lines) - 1, -1, -1) if lines[k].startswith("Aborting")), len(lines))
+        context = "\n".join(lines[max(0, abort - 15):abort + 1])
+        injected = any("nemesis: disk" in line or "nemesis: fault point" in line for line in lines)
+        if injected and INJECTED_ERROR.search(context):
+            # A deliberate abort on an injected error, e.g. the commit log
+            # failing its sync at shutdown: Scylla stops rather than risk
+            # its data.
+            return "fault-abort", manifest
+        return "crash", manifest
     if manifest.get("failed") is not None:
+        if any(isinstance(c, int) and c > 0 for c in codes[:-1]):
+            # The client gave up with servers down.
+            return "inconclusive", manifest
         return "failed", manifest
     return "ok", manifest
 
@@ -292,9 +316,10 @@ def main():
             corpus.append(entry_cfg)
             with open(corpus_file, "a") as f:
                 f.write(json.dumps(entry_cfg) + "\n")
-        entry = dict(cfg, verdict=verdict, exit=manifest.get("exit"), restarts=manifest.get("restarts"),
+        entry = dict(cfg, verdict=verdict, exit=manifest.get("exit"),
+                     server_exits=sum(1 for c in (manifest.get("exit") or [])[:-1] if isinstance(c, int) and c > 0), restarts=manifest.get("restarts"),
                      faults=faults, edges=len(edges), new_edges=new, seconds=round(elapsed, 1), run_dir=str(run_dir))
-        if verdict not in ("ok", "inconclusive"):
+        if verdict not in ("ok", "inconclusive", "fault-abort"):
             rp = subprocess.run([sys.executable, str(HERE / "conductor.py"), "--replay", str(run_dir),
                                  "--timeout", str(args.timeout)], capture_output=True, text=True)
             entry["replay"] = rp.stdout.strip().splitlines()[-1] if rp.stdout.strip() else rp.stderr.strip()[-200:]

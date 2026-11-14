@@ -135,8 +135,13 @@ class Cluster:
                         self.kill()
                 elif rc is not None:
                     codes[i] = rc
-                    if rc != 0 and failed is None:
-                        # One node failed: the others would wait for it forever.
+                    # A node that exits, even with an error (e.g. a server
+                    # that cannot start on a failing disk), gives up its
+                    # place in the simulation, and the others go on.  One
+                    # killed by a signal (an abort, a crash) does not: the
+                    # others would wait for it forever.  Nor does the node
+                    # that ends the cluster stop the others when it fails.
+                    if failed is None and ((rc < 0 and not self.released(i)) or (rc != 0 and i == self.ends_cluster)):
                         failed = i
                         self.kill()
             if time.monotonic() > deadline:
@@ -151,6 +156,14 @@ class Cluster:
         for log in self.logs:
             log.close()
         return codes, restarts, failed
+
+    def released(self, i):
+        """Whether node i gave up its place in the simulation before dying
+        (an exit or a deliberate abort logs "node i exits")."""
+        with open(self.run_dir / f"node-{i}" / "output.txt", "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 65536))
+            return f"node {i} exits".encode() in f.read()
 
     def kill(self):
         for q in self.procs:

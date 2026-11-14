@@ -926,7 +926,7 @@ static void prepopulate(const raw_cql_test_config& cfg) {
             connected_socket superuser_cs;
             for (int attempt = 0; attempt < 200; ++attempt) {
                 try {
-                    superuser_cs = connect(socket_address{net::inet_address{cfg.remote_host}, cfg.port}).get();
+                    superuser_cs = connect(pick_coordinator(cfg)).get();
                 } catch (...) {
                     superuser_cs = connected_socket();
                 }
@@ -960,7 +960,7 @@ static void prepopulate(const raw_cql_test_config& cfg) {
             connected_socket cs;
             for (int attempt = 0; attempt < 200; ++attempt) {
                 try {
-                    cs = connect(socket_address{net::inet_address{cfg.remote_host}, cfg.port}).get();
+                    cs = connect(pick_coordinator(cfg)).get();
                 } catch (...) {
                     cs = connected_socket();
                 }
@@ -1019,7 +1019,7 @@ static void wait_for_cql(const raw_cql_test_config& cfg, abort_source& as) {
     for (int attempt = 0; attempt < 3000; ++attempt) {
         as.check();
         try {
-            auto cs = connect(socket_address{net::inet_address{cfg.remote_host}, cfg.port}).get();
+            auto cs = connect(pick_coordinator(cfg)).get();
             auto conn = make_connection(std::move(cs), cfg);
             // Always stop the connection (joining its reader fiber) before it is
             // destroyed, even if startup() throws: destroying the connection
