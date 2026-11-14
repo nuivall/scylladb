@@ -202,7 +202,7 @@ def replay(args):
         # output (the others were killed at a real time, so they are not
         # compared).
         ok = (failed == orig_failed and codes[failed] == manifest["exit"][failed]
-              and comparable_output(orig / f"node-{failed}" / "output.txt")
+              and comparable_output(run_dir / f"node-{failed}" / "output.txt")
               == comparable_output(out / f"node-{failed}" / "output.txt"))
         print(f"the original run failed on node {orig_failed} (exit {manifest['exit'][orig_failed]});"
               f" the replay {'failed the same way' if ok else 'did not'}")
