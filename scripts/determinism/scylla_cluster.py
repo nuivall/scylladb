@@ -181,8 +181,9 @@ def main():
             client_args += " --keyspace-options \"AND tablets = {'initial': 4} AND consistency = 'global'\""
         if args.decommission_at is not None:
             client_args += f" --topology {args.decommission_at}:decommission:127.0.0.{args.nodes}"
-        if args.nemesis:
-            # Survive server crashes and connection resets: reconnect.
+        if args.nemesis or args.decommission_at is not None or args.joiners:
+            # Survive server crashes, connection resets, and servers that
+            # leave (their connections break) or are not up yet: reconnect.
             client_args += " --continue-after-error 1 --connection-per-request 1"
         # Any server coordinates: the client goes on while some are down.
         client_args += " --coordinators " + ",".join(f"127.0.0.{i + 1}" for i in range(servers))
