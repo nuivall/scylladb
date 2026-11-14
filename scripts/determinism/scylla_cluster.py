@@ -129,6 +129,8 @@ def main():
                              " so that the nemesis has time to strike")
     parser.add_argument("--lwt", action="store_true",
                         help="register workload through LWT: conditional writes, SERIAL reads")
+    parser.add_argument("--tablets", action="store_true",
+                        help="the client's keyspace on tablets (by default the server's default, vnodes)")
     parser.add_argument("--strong", action="store_true",
                         help="strongly consistent tables (keyspace consistency = 'global', on tablets)")
     parser.add_argument("--joiners", type=int, default=0,
@@ -179,6 +181,8 @@ def main():
             client_args += " --client-timestamps 1"
         if args.strong:
             client_args += " --keyspace-options \"AND tablets = {'initial': 4} AND consistency = 'global'\""
+        elif args.tablets:
+            client_args += " --keyspace-options \"AND tablets = {'enabled': true}\""
         if args.decommission_at is not None:
             client_args += f" --topology {args.decommission_at}:decommission:127.0.0.{args.nodes}"
         if args.nemesis or args.decommission_at is not None or args.joiners:

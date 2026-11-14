@@ -84,6 +84,12 @@ def random_config(rng, args):
         if rng.random() < 0.3:
             cfg["joiners"] = 1
             cfg["join_at"] = rng.choice([5, 15, 30])
+    cfg["tablets"] = rng.random() < 0.5
+    if cfg.get("consistency") == "lwt" and ("decommission_at" in cfg or "joiners" in cfg):
+        # LWT on vnodes is not linearizable across topology changes, and
+        # will not be: Paxos state is not streamed (scylladb/scylladb#5251,
+        # closed as not planned; tablets migrate it).
+        cfg["tablets"] = True
     return cfg
 
 
@@ -196,6 +202,8 @@ def mutate(parent, rng, args):
         child["consistency"] = "quorum"
     if child["nodes"] < 4 or not child["client_seconds"]:
         child.pop("decommission_at", None)
+    if child.get("consistency") == "lwt" and ("decommission_at" in child or "joiners" in child):
+        child["tablets"] = True  # see random_config
     if not child["client_seconds"]:
         child.pop("joiners", None)
         child.pop("join_at", None)
@@ -300,6 +308,8 @@ def main():
             cmd += ["--client-seconds", str(cfg["client_seconds"])]
         if cfg.get("consistency") in ("lwt", "strong"):
             cmd += [f"--{cfg['consistency']}"]
+        if cfg.get("tablets"):
+            cmd += ["--tablets"]
         if "decommission_at" in cfg:
             cmd += ["--decommission-at", str(cfg["decommission_at"])]
         if "joiners" in cfg:
