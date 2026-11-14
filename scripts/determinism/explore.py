@@ -100,6 +100,57 @@ def count_nemesis_events(run_dir):
     return counts
 
 
+# A log line's template: the message with numbers, ids and addresses
+# taken out, so that one code path gives one template.
+LOG_PREFIX = re.compile(r"^(TRACE|DEBUG|INFO|WARN|ERROR)\s+\S+ \S+ \[shard \d+:?\s*\w*\] (\S+) - ")
+LOG_VARIABLE = re.compile(r"[0-9a-f]{8}-[0-9a-f-]{27}|0x[0-9a-f]+|\b(?=[0-9a-f]*\d)[0-9a-f]{6,}\b|-[0-9a-f]{32}\b"
+                          r"|\d+(\.\d+)*|\{[^{}]*\}|\[[^\[\]]*\]")
+
+
+def log_templates(run_dir):
+    """The set of log templates of a run's server nodes: the feedback that
+    guides the exploration, as coverage would (but without instrumenting
+    the build)."""
+    templates = set()
+    for out in run_dir.glob("node-*/output.txt"):
+        for line in out.read_text(errors="replace").splitlines():
+            m = LOG_PREFIX.match(line)
+            if m:
+                templates.add(f"{m.group(1)} {m.group(2)} {LOG_VARIABLE.sub('#', line[m.end():])[:200]}")
+    return templates
+
+
+def mutate(parent, rng, args):
+    """A configuration near a corpus entry: a new seed and one setting
+    drawn afresh."""
+    fresh = random_config(rng, args)
+    child = dict(parent)
+    child["seed"] = fresh["seed"]
+    key = rng.choice([k for k in fresh if k != "seed"] + ["nemesis", "decommission_at", "joiners"])
+    if key in fresh:
+        child[key] = fresh[key]
+        if key == "joiners":
+            child["join_at"] = fresh["join_at"]
+    else:
+        child.pop(key, None)
+        if key == "joiners":
+            child.pop("join_at", None)
+    # Keep it coherent.
+    if child["workload"] != "register":
+        child.pop("consistency", None)
+    elif "consistency" not in child:
+        child["consistency"] = "quorum"
+    if child["nodes"] < 4 or not child["client_seconds"]:
+        child.pop("decommission_at", None)
+    if not child["client_seconds"]:
+        child.pop("joiners", None)
+        child.pop("join_at", None)
+    for k in ("parent",):
+        child.pop(k, None)
+    child["parent"] = parent["seed"]
+    return child
+
+
 def classify(run_dir):
     manifest = json.loads((run_dir / "cluster.json").read_text())
     codes = manifest.get("exit", [])
@@ -130,14 +181,25 @@ def main():
                         help="no fault points in the fault plans (for a build without them: configure.py"
                              " --deterministic, or dev and debug builds have them)")
     parser.add_argument("--timeout", type=float, default=3600)
+    parser.add_argument("--no-guided", dest="guided", action="store_false",
+                        help="only random configurations; by default half of the runs mutate a configuration"
+                             " whose run logged messages no run had logged before")
     args = parser.parse_args()
 
     work = pathlib.Path(args.work_dir).resolve()
     work.mkdir(parents=True, exist_ok=True)
     rng = random.Random(args.rng_seed)
     results = work / "results.jsonl"
+    # The feedback, kept across invocations on the same work dir.
+    templates_file = work / "templates.txt"
+    corpus_file = work / "corpus.jsonl"
+    seen = set(templates_file.read_text().splitlines()) if templates_file.exists() else set()
+    corpus = [json.loads(line) for line in corpus_file.read_text().splitlines()] if corpus_file.exists() else []
     for n in range(args.runs):
-        cfg = random_config(rng, args)
+        if args.guided and corpus and rng.random() < 0.5:
+            cfg = mutate(rng.choice(corpus), rng, args)
+        else:
+            cfg = random_config(rng, args)
         # Same-length names: paths change allocation sizes, so a replay
         # must run where the run did (see conductor.py).
         run_dir = work / f"run-{cfg['seed']:010d}"
@@ -161,8 +223,17 @@ def main():
         elapsed = time.monotonic() - t0
         verdict, manifest = classify(run_dir)
         faults = count_nemesis_events(run_dir)
+        new = log_templates(run_dir) - seen
+        if new:
+            seen |= new
+            with open(templates_file, "a") as f:
+                f.write("".join(t + "\n" for t in sorted(new)))
+            if seen != new:  # not the very first run
+                corpus.append(cfg)
+                with open(corpus_file, "a") as f:
+                    f.write(json.dumps(cfg) + "\n")
         entry = dict(cfg, verdict=verdict, exit=manifest.get("exit"), restarts=manifest.get("restarts"),
-                     faults=faults, seconds=round(elapsed, 1), run_dir=str(run_dir))
+                     faults=faults, new_templates=len(new), seconds=round(elapsed, 1), run_dir=str(run_dir))
         if verdict not in ("ok", "inconclusive"):
             rp = subprocess.run([sys.executable, str(HERE / "conductor.py"), "--replay", str(run_dir),
                                  "--timeout", str(args.timeout)], capture_output=True, text=True)
@@ -174,7 +245,7 @@ def main():
         print(f"[{n + 1}/{args.runs}] {verdict} seed={cfg['seed']} nodes={cfg['nodes']} chaos={cfg['chaos']}"
               f" nemesis={'yes' if 'nemesis' in cfg else 'no'} {cfg['workload']}/{cfg.get('consistency', 'quorum')}"
               f"{' decommission' if 'decommission_at' in cfg else ''}{' join' if 'joiners' in cfg else ''}"
-              f" faults={sum(faults.values())} restarts={manifest.get('restarts')} {elapsed:.0f}s {entry.get('replay', '')}", flush=True)
+              f" faults={sum(faults.values())} new={len(new)} restarts={manifest.get('restarts')} {elapsed:.0f}s {entry.get('replay', '')}", flush=True)
     return 0
 
 
