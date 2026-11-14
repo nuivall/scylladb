@@ -663,38 +663,57 @@ static void prepopulate(const raw_cql_test_config& cfg) {
             std::cout << "Created role '" << non_superuser_name << "' with SELECT, MODIFY permissions on all tables" << std::endl;
         }
 
-        connected_socket cs;
-        for (int attempt = 0; attempt < 200; ++attempt) {
+        // Partitions written so far, over all tables.  With
+        // --continue-after-error, a failure (the server restarting, a
+        // connection reset: see scripts/determinism) reconnects and goes on
+        // from where it stopped.
+        uint64_t done = 0;
+        for (int round = 0;; ++round) {
+            connected_socket cs;
+            for (int attempt = 0; attempt < 200; ++attempt) {
+                try {
+                    cs = connect(socket_address{net::inet_address{cfg.remote_host}, cfg.port}).get();
+                } catch (...) {
+                    cs = connected_socket();
+                }
+                if (cs) {
+                    break;
+                }
+                sleep(std::chrono::milliseconds(25)).get();
+            }
+            if (!cs) {
+                throw std::runtime_error("populate phase: failed to connect");
+            }
+            auto conn = make_connection(std::move(cs), cfg);
+            std::exception_ptr ep;
             try {
-                cs = connect(socket_address{net::inet_address{cfg.remote_host}, cfg.port}).get();
+                conn->startup().get();
+                if (!cfg.create_non_superuser) {
+                    ensure_schema(*conn, cfg.tables).get();
+                }
+                conn->prepare_statements(cfg.tables).get();
+                for (; done < uint64_t(cfg.tables) * cfg.partitions; ++done) {
+                    conn->write_one(done / cfg.partitions, done % cfg.partitions).get();
+                }
             } catch (...) {
-                cs = connected_socket();
+                ep = std::current_exception();
             }
-            if (cs) {
-                break;
-            }
-            sleep(std::chrono::milliseconds(25)).get();
-        }
-        if (!cs) {
-            throw std::runtime_error("populate phase: failed to connect");
-        }
-        auto conn = make_connection(std::move(cs), cfg);
-        try {
-            conn->startup().get();
-            if (!cfg.create_non_superuser) {
-                ensure_schema(*conn, cfg.tables).get();
-            }
-            conn->prepare_statements(cfg.tables).get();
-            for (unsigned t = 0; t < cfg.tables; ++t) {
-                for (uint64_t seq = 0; seq < cfg.partitions; ++seq) {
-                    conn->write_one(t, seq).get();
+            try {
+                conn->stop().get();
+            } catch (...) {
+                if (!ep) {
+                    ep = std::current_exception();
                 }
             }
-        } catch (...) {
-            conn->stop().get();
-            throw;
+            if (!ep) {
+                break;
+            }
+            if (!cfg.continue_after_error || round == 100) {
+                std::rethrow_exception(ep);
+            }
+            fmt::print(std::cerr, "Population: {}; reconnecting\n", ep);
+            sleep(std::chrono::milliseconds(100)).get();
         }
-        conn->stop().get();
         std::cout << "Pre-populated " << cfg.partitions << " partitions" << std::endl;
     } catch (...) {
         fmt::print(std::cerr, "Population failed: {}\n", std::current_exception());

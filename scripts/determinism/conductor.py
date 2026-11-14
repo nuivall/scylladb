@@ -205,7 +205,7 @@ def main():
     parser.add_argument("--timeout", type=float, default=600, help="seconds before the cluster is killed")
     parser.add_argument("--nemesis", default="",
                         help="faults to inject, as key=value,... (interval_ms, partition, partition_min_ms,"
-                             " partition_max_ms, reset, crash, down_min_ms, down_max_ms); see"
+                             " partition_max_ms, reset, crash, down_min_ms, down_max_ms, targets); see"
                              " seastar/src/core/sim.cc")
     parser.add_argument("--ends-cluster", type=int, default=None, metavar="I",
                         help="when node I exits, the other nodes exit too (at a deterministic point); for"

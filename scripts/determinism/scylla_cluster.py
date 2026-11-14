@@ -95,14 +95,22 @@ def main():
         conf.write_text(yaml.safe_dump(node_config(i, seeds)))
         nodes.append(f"{scylla} --options-file {conf} {common} {args.node_args}")
     if not args.no_client:
+        client_args = args.client_args
+        if args.nemesis:
+            # Survive server crashes and connection resets: reconnect.
+            client_args += " --continue-after-error 1 --connection-per-request 1"
         nodes.append(f"{scylla} perf-cql-raw --remote-host 127.0.0.1 --startup-delay {args.client_delay}"
-                     f" {args.client_args} --smp {args.smp} -m 512M --overprovisioned")
+                     f" {client_args} --smp {args.smp} -m 512M --overprovisioned")
     cmd = [sys.executable, str(HERE / "conductor.py"), "--run-dir", str(run_dir), "--chaos", str(args.chaos),
            "--timeout", str(args.timeout)]
     if args.seed is not None:
         cmd += ["--seed", str(args.seed)]
     if args.nemesis:
-        cmd += ["--nemesis", args.nemesis]
+        nemesis = args.nemesis
+        if not args.no_client and "targets=" not in nemesis:
+            # Crash and cut off servers only: the client drives the workload.
+            nemesis += f",targets={args.nodes}"
+        cmd += ["--nemesis", nemesis]
     if not args.no_client:
         # The servers run until stopped: end the run with the client.
         cmd += ["--ends-cluster", str(args.nodes)]
