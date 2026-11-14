@@ -139,8 +139,12 @@ def main():
     for i in range(args.nodes):
         (run_dir / f"node-{i}").mkdir(parents=True, exist_ok=True)
         conf = run_dir / f"node-{i}" / "scylla.yaml"
-        conf.write_text(yaml.safe_dump(node_config(i, seeds, parse_injections(args.injections,
-                                                                                 args.injection_probability))))
+        injections = parse_injections(args.injections, args.injection_probability)
+        for inj in injections:
+            # Not while the node starts and joins: a failed join just ends
+            # the run (see utils/error_injection.hh).
+            inj.setdefault("after_ms", str(args.client_delay * 1000))
+        conf.write_text(yaml.safe_dump(node_config(i, seeds, injections)))
         nodes.append(f"{scylla} --options-file {conf} {common} {args.node_args}")
     if not args.no_client:
         client_args = args.client_args

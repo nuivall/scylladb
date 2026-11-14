@@ -154,11 +154,17 @@ class error_injection {
         // If set, each entry fires with this probability, decided by the
         // seeded seastar::sim fault stream, so runs are reproducible.
         std::optional<double> probability;
+        // Simulation only: with the "after_ms" parameter, the injection
+        // fires only once this much virtual time has passed since it was
+        // enabled (e.g. not while the node starts and joins the cluster).
+        std::optional<int64_t> after_ms;
+        int64_t enabled_at_ns = seastar::sim::active() ? seastar::sim::virtual_now() : 0;
 
         explicit injection_shared_data(error_injection_parameters parameters, std::string_view injection_name)
             : parameters(std::move(parameters))
             , injection_name(injection_name)
             , probability(get<double>("probability"))
+            , after_ms(get<int64_t>("after_ms"))
             {}
 
         template <typename T>
@@ -374,6 +380,10 @@ private:
     // An injection enabled with the "probability" parameter fires only on
     // some entries; see injection_shared_data::probability.
     static bool fires(const injection_data& data) noexcept {
+        if (auto a = data.shared_data->after_ms; a && seastar::sim::active()
+                && seastar::sim::virtual_now() - data.shared_data->enabled_at_ns < *a * 1'000'000) {
+            return false;
+        }
         auto p = data.shared_data->probability;
         return !p || seastar::sim::chance(seastar::sim::stream::fault, *p);
     }
