@@ -163,6 +163,8 @@ def main():
         if args.nemesis:
             # Survive server crashes and connection resets: reconnect.
             client_args += " --continue-after-error 1 --connection-per-request 1"
+        # Any server coordinates: the client goes on while some are down.
+        client_args += " --coordinators " + ",".join(f"127.0.0.{i + 1}" for i in range(args.nodes))
         nodes.append(f"{scylla} perf-cql-raw --remote-host 127.0.0.1 --startup-delay {args.client_delay}"
                      f" {client_args} --smp {args.smp} -m 512M --overprovisioned")
     cmd = [sys.executable, str(HERE / "conductor.py"), "--run-dir", str(run_dir), "--chaos", str(args.chaos),

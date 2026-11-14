@@ -80,6 +80,9 @@ struct raw_cql_test_config {
     unsigned replication_factor = 0;
     // Read back every populated partition at the end.
     bool verify = false;
+    // Hosts to send data operations to, one picked at random per connection
+    // (empty: remote_host).
+    std::vector<std::string> coordinators;
 };
 
 } // namespace perf
@@ -691,15 +694,24 @@ static future<> do_request(raw_cql_connection& c, const raw_cql_test_config& cfg
     }
 }
 
+// The native transport address of a coordinator for data operations.
+static socket_address pick_coordinator(const raw_cql_test_config& cfg) {
+    const auto& host = cfg.coordinators.empty() ? cfg.remote_host
+            : cfg.coordinators[tests::random::get_int<size_t>(cfg.coordinators.size() - 1)];
+    return socket_address{net::inet_address{host}, cfg.port};
+}
+
 // Create a fresh connection, run a single operation, then let it go out of scope.
 static future<> run_one_with_new_connection(const raw_cql_test_config& cfg) {
     connected_socket cs;
     try {
-        cs = co_await connect(socket_address{net::inet_address{cfg.remote_host}, cfg.port});
+        cs = co_await connect(pick_coordinator(cfg));
     } catch (...) {
         cs = connected_socket();
     }
     if (!cs) {
+        // The node may be down: don't spin on it.
+        co_await sleep(std::chrono::milliseconds(100));
         throw std::runtime_error("Failed to connect (single attempt)");
     }
     auto c = make_connection(std::move(cs), cfg);
@@ -775,7 +787,7 @@ static future<> prepare_thread_connections(const raw_cql_test_config& cfg) {
         connected_socket cs;
         for (int attempt = 0; attempt < 200; ++attempt) {
             try {
-                cs = co_await connect(socket_address{net::inet_address{cfg.remote_host}, cfg.port});
+                cs = co_await connect(pick_coordinator(cfg));
             } catch (...) {
                 cs = connected_socket();
             }
@@ -933,7 +945,7 @@ static void verify_population(const raw_cql_test_config& cfg) {
     while (next < total) {
         connected_socket cs;
         try {
-            cs = connect(socket_address{net::inet_address{cfg.remote_host}, cfg.port}).get();
+            cs = connect(pick_coordinator(cfg)).get();
         } catch (...) {
             ++failed_reads;
             if (failed_reads > 10000) {
@@ -1096,7 +1108,8 @@ std::function<int(int, char**)> perf_cql_raw(std::function<int(int, char**)> scy
             ("startup-delay", bpo::value<unsigned>()->default_value(0), "with --remote-host, seconds to wait before connecting (e.g. for the cluster to boot in a simulation)")
             ("consistency", bpo::value<std::string>()->default_value("one"), "consistency level of data reads and writes: one, quorum or all")
             ("replication-factor", bpo::value<unsigned>()->default_value(0), "replication factor of the keyspace (0: the server's default)")
-            ("verify", bpo::value<bool>()->default_value(false), "at the end, read back every populated partition and fail if one is missing");
+            ("verify", bpo::value<bool>()->default_value(false), "at the end, read back every populated partition and fail if one is missing")
+            ("coordinators", bpo::value<std::string>()->default_value(""), "with --remote-host, comma-separated hosts to send data operations to, one picked at random per connection (default: the remote host)");
         bpo::variables_map vm;
         bpo::store(bpo::command_line_parser(ac,av).options(opts_desc).allow_unregistered().run(), vm);
 
@@ -1117,6 +1130,9 @@ std::function<int(int, char**)> perf_cql_raw(std::function<int(int, char**)> scy
         c.json_result_file = vm["json-result"].as<std::string>();
         c.replication_factor = vm["replication-factor"].as<unsigned>();
         c.verify = vm["verify"].as<bool>();
+        if (auto hosts = vm["coordinators"].as<std::string>(); !hosts.empty()) {
+            boost::split(c.coordinators, hosts, boost::is_any_of(","));
+        }
         if (auto cl = vm["consistency"].as<std::string>(); cl == "one") {
             c.consistency = 0x0001;
         } else if (cl == "quorum") {
