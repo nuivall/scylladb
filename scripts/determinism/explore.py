@@ -45,13 +45,18 @@ def random_config(rng, args):
         "nodes": nodes,
     }
     if rng.random() < args.nemesis_share:
+        while True:
+            partition, reset, crash = (rng.choice([0, 0.1, 0.2, 0.4]), rng.choice([0, 0.1, 0.3]),
+                                       rng.choice([0, 0.05, 0.15, 0.3]))
+            if partition or reset or crash:
+                break
         cfg["nemesis"] = ",".join([
             f"interval_ms={rng.choice([500, 1000, 2000, 5000])}",
-            f"partition={rng.choice([0, 0.1, 0.2, 0.4])}",
+            f"partition={partition}",
             "partition_min_ms=100",
             f"partition_max_ms={rng.choice([1000, 5000, 20000])}",
-            f"reset={rng.choice([0, 0.1, 0.3])}",
-            f"crash={rng.choice([0, 0.05, 0.15, 0.3])}",
+            f"reset={reset}",
+            f"crash={crash}",
             "down_min_ms=200",
             f"down_max_ms={rng.choice([2000, 10000, 30000])}",
         ])
