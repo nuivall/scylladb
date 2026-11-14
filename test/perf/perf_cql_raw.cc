@@ -609,7 +609,12 @@ public:
             co_return;
         }
         for (unsigned i = 0; i < tables; ++i) {
-            _write_stmt_ids.push_back(co_await prepare_query(fmt::format("INSERT INTO ks.cf{}(pk,c0,c1,c2,c3,c4) VALUES (?,0x01,0x02,0x03,0x04,0x05)", i)));
+            // With LWT, the population goes through Paxos too: mixing LWT and
+            // plain writes of a partition is unsupported, as their timestamps
+            // come from different clocks (a plain write may win over a later
+            // LWT one when the clocks of the coordinators are skewed).
+            _write_stmt_ids.push_back(co_await prepare_query(fmt::format("INSERT INTO ks.cf{}(pk,c0,c1,c2,c3,c4) VALUES (?,0x01,0x02,0x03,0x04,0x05){}",
+                    i, _lwt ? " IF NOT EXISTS" : "")));
             _read_stmt_ids.push_back(co_await prepare_query(fmt::format("SELECT * FROM ks.cf{} WHERE pk=?", i)));
             if (_registers) {
                 _register_write_stmt_ids.push_back(co_await prepare_query(_lwt
