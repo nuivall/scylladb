@@ -71,6 +71,7 @@ def main():
                         help="arguments of scylla perf-cql-raw (default: %(default)s)")
     parser.add_argument("--no-client", action="store_true", help="only boot the cluster")
     parser.add_argument("--node-args", default="", help="extra arguments for every scylla node")
+    parser.add_argument("--nemesis", default="", help="faults to inject (see conductor.py --nemesis)")
     args = parser.parse_args()
 
     scylla = os.path.realpath(args.scylla)
@@ -96,6 +97,11 @@ def main():
            "--timeout", str(args.timeout)]
     if args.seed is not None:
         cmd += ["--seed", str(args.seed)]
+    if args.nemesis:
+        cmd += ["--nemesis", args.nemesis]
+    if not args.no_client:
+        # The servers run until stopped: end the run with the client.
+        cmd += ["--ends-cluster", str(args.nodes)]
     for n in nodes:
         cmd += ["--node", n]
     return subprocess.run(cmd).returncode

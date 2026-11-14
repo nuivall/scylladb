@@ -51,7 +51,7 @@ CRASH_EXIT = 77
 class Cluster:
     """The node processes of a run; restarts crashed nodes."""
 
-    def __init__(self, run_dir, nodes, sim_args_for, nemesis):
+    def __init__(self, run_dir, nodes, sim_args_for, nemesis, ends_cluster=None):
         self.run_dir = run_dir
         self.nodes = nodes
         self.sim_args_for = sim_args_for  # (node, incarnation) -> args
@@ -65,6 +65,7 @@ class Cluster:
             nemesis_file = run_dir / "nemesis.conf"
             nemesis_file.write_text("".join(f"{k}={v}\n" for k, v in sorted(nemesis.items())))
             self.env["SEASTAR_SIM_NEMESIS"] = str(nemesis_file)
+        self.ends_cluster = ends_cluster
         self.procs = [None] * len(nodes)
         self.incarnation = [0] * len(nodes)
         self.logs = []
@@ -79,7 +80,10 @@ class Cluster:
             "--network-stack", "sim"]
         log = open(node_dir / "output.txt", "ab")
         self.logs.append(log)
-        self.procs[i] = subprocess.Popen(argv, cwd=node_dir, stdout=log, stderr=subprocess.STDOUT, env=self.env,
+        env = self.env
+        if i == self.ends_cluster:
+            env = dict(env, SEASTAR_SIM_ENDS_CLUSTER="1")
+        self.procs[i] = subprocess.Popen(argv, cwd=node_dir, stdout=log, stderr=subprocess.STDOUT, env=env,
                                          start_new_session=True)
 
     def wait(self, timeout):
@@ -131,6 +135,9 @@ def main():
                         help="faults to inject, as key=value,... (interval_ms, partition, partition_min_ms,"
                              " partition_max_ms, reset, crash, down_min_ms, down_max_ms); see"
                              " seastar/src/core/sim.cc")
+    parser.add_argument("--ends-cluster", type=int, default=None, metavar="I",
+                        help="when node I exits, the other nodes exit too (at a deterministic point); for"
+                             " servers that run until stopped, with a client node that ends the run")
     args = parser.parse_args()
 
     if args.replay:
@@ -138,6 +145,7 @@ def main():
         manifest = json.loads((old / "cluster.json").read_text())
         nodes = manifest["nodes"]
         nemesis = manifest.get("nemesis", {})
+        ends_cluster = manifest.get("ends_cluster")
         run_dir = pathlib.Path(args.run_dir or f"{old}.replay").resolve()
         run_dir.mkdir(parents=True, exist_ok=True)
         def sim_args_for(i, k):
@@ -147,18 +155,19 @@ def main():
             parser.error("give --node for every node and --run-dir, or --replay")
         nodes = args.node
         nemesis = dict(kv.split("=", 1) for kv in args.nemesis.split(",") if kv)
+        ends_cluster = args.ends_cluster
         seed = args.seed if args.seed is not None else int.from_bytes(os.urandom(4), "little")
         run_dir = pathlib.Path(args.run_dir).resolve()
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "cluster.json").write_text(json.dumps({"nodes": nodes, "seed": seed, "chaos": args.chaos,
-                                                          "nemesis": nemesis}, indent=2))
+                                                          "nemesis": nemesis, "ends_cluster": ends_cluster}, indent=2))
 
         def sim_args_for(i, k):
             return ["--sim-mode", "deterministic", "--sim-seed", str(seed), "--sim-chaos", str(args.chaos),
                     "--sim-repro-out", str(run_dir / f"node-{i}.{k}.repro")]
         print(f"cluster seed {seed}, chaos {args.chaos}, {len(nodes)} nodes, run dir {run_dir}")
 
-    cluster = Cluster(run_dir, nodes, sim_args_for, nemesis)
+    cluster = Cluster(run_dir, nodes, sim_args_for, nemesis, ends_cluster)
     codes, restarts = cluster.wait(args.timeout)
     ok = all(c == 0 for c in codes)
     if restarts:
@@ -167,7 +176,7 @@ def main():
         print(f"node {i}: exit {c}, output {run_dir / f'node-{i}' / 'output.txt'}")
     if not args.replay:
         (run_dir / "cluster.json").write_text(json.dumps(
-            {"nodes": nodes, "seed": seed, "chaos": args.chaos, "nemesis": nemesis, "exit": codes,
+            {"nodes": nodes, "seed": seed, "chaos": args.chaos, "nemesis": nemesis, "ends_cluster": ends_cluster, "exit": codes,
              "restarts": restarts}, indent=2))
     print("OK" if ok else "FAILED", f"(replay with: {sys.argv[0]} --replay {run_dir})" if not args.replay else "")
     return 0 if ok else 1
