@@ -140,7 +140,8 @@ def main():
     parser.add_argument("--node-args", default="", help="extra arguments for every scylla node")
     parser.add_argument("--nemesis", default="",
                         help="the fault plan, as key=value,... (see nemesis() in seastar/src/core/sim.cc):"
-                             " network partitions and resets, crashes, and fault points"
+                             " network partitions and resets, crashes, disk errors (disk_error=p, disk_full=p),"
+                             " clock skew (clock_skew_ms=N), and fault points"
                              " (faults=name[:p];..., \"default\" for DEFAULT_FAULT_POINTS, and fault_probability=p)")
     args = parser.parse_args()
 
@@ -171,6 +172,10 @@ def main():
             client_args += f" --operations-per-shard {args.client_ops}"
         if args.lwt:
             client_args += " --lwt 1"
+        elif "clock_skew_ms=" in args.nemesis:
+            # Coordinators stamp writes with their (skewed) clocks: last
+            # write wins could legitimately reorder a register's writes.
+            client_args += " --client-timestamps 1"
         if args.strong:
             client_args += " --keyspace-options \"AND tablets = {'initial': 4} AND consistency = 'global'\""
         if args.decommission_at is not None:

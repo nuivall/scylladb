@@ -47,8 +47,9 @@ or an unseeded RNG: it would make runs irreproducible.
 `--sim-mode deterministic --sim-seed N --sim-chaos C`:
 
 * virtual time: `clock_gettime`, `gettimeofday` and `time` are overridden
-  for the whole executable (`Seastar_SIM_CLOCK`, on in all build modes;
-  `configure.py --no-sim-clock` turns it off), so `std::chrono`,
+  for the whole executable (`Seastar_SIM_CLOCK`, on in all build modes and
+  with `--deterministic`; `configure.py --no-sim-clock` turns it off), so
+  `std::chrono`,
   `lowres_clock`, `db_clock`, `gc_clock` all follow virtual time; an idle
   shard parks and time jumps to the earliest deadline once all shards are
   idle.  `SEASTAR_SIM_CLOCK=1` in the environment makes clocks virtual
@@ -112,6 +113,7 @@ them under the conductor:
     scripts/determinism/conductor.py --replay /tmp/sc
 
 The **nemesis** (`--nemesis`, see `nemesis()` in seastar/src/core/sim.cc)
+runs the run's fault plan, the one place all faults are configured.  It
 ticks at decided virtual times and may cut a node off from the others
 (data and connects are held until the partition heals), reset a
 connection, or crash a node: the node exits at its next turn (exit status
@@ -123,6 +125,27 @@ partitions to nodes below N (the servers; `scylla_cluster.py` sets it).
 When the client exits (`--ends-cluster`), the other nodes stop at their
 next turns.  A node that exits on its own (`exit`, `_exit`) gives up its
 place in the pacer.
+
+The plan also lists **fault points**: places in the application that can
+fail on purpose, i.e. Scylla's error injections (`utils/error_injection.hh`).
+`faults=name[:p];...` arms them on every node at startup, and each time one
+is reached `sim::fault()` decides, from the `fault` stream, whether it fires
+(with chance `p`, default `fault_probability`).  `scylla_cluster.py`
+expands `faults=default` to points on the write path, flushes, gossip and
+topology (`DEFAULT_FAULT_POINTS`).  No fault of the plan strikes before
+`start_ms` (`scylla_cluster.py` sets it to when the client starts, after
+the cluster has formed), and every fault is logged as a `nemesis:` line,
+which the explorer counts.
+
+Fault points are compiled in by `configure.py --deterministic`, which
+builds every selected mode (release included) for simulation: virtual time
+and fault points.  Without it only dev and debug builds have fault points,
+and release builds compile them to nothing.
+
+Topology changes run during the workload: `--joiners N --join-at S` start
+servers that wait (in virtual time, `SEASTAR_SIM_START_DELAY_MS`) and join
+S seconds into the workload; `--decommission-at S` makes the client
+decommission the last server then (through the REST API).
 
 The client checks what the cluster acknowledged (`--verify`, writes and
 reads at quorum, RF 3).  `--client-workload write` overwrites random
@@ -137,15 +160,18 @@ writes, reads that miss a quorum write.  `--client-seconds S` runs the
 workload for S virtual seconds rather than a number of operations, so that
 the nemesis, which starts with the client, has time to strike.
 
-`scylla_cluster.py --injections default` (or `name[:probability],...`)
-enables error injections that fire with a probability decided by the
-`fault` stream; it needs a build with error injection (dev or debug).
+`--lwt` runs the register workload through LWT (conditional writes,
+SERIAL reads); `--strong` on strongly consistent tables (keyspace
+`consistency = 'global'`).  The client reports how many writes were
+acknowledged and reads checked; the explorer calls a run where faults left
+next to nothing to check inconclusive.
 
 ## Exploring
 
 * `scripts/determinism/explore.py` runs `scylla_cluster.py` with random
-  seeds, chaos levels, cluster sizes, workloads, nemesis settings and
-  error injections, replays every failure to confirm it, keeps its run
+  seeds, chaos levels, cluster sizes, workloads, consistency levels,
+  topology changes and fault plans, replays every failure to confirm it,
+  keeps its run
   directory, and logs each run (with the faults the nemesis struck) to
   `results.jsonl`.
 * `scripts/determinism/sweep.py` runs test binaries across seeds and chaos

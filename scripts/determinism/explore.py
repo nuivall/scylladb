@@ -65,6 +65,12 @@ def random_config(rng, args):
         ]
         if points:
             plan += ["faults=default", f"fault_probability={rng.choice([0.005, 0.02, 0.05, 0.1])}"]
+        if rng.random() < 0.25:
+            plan += [f"disk_error={rng.choice([0.0001, 0.001])}"]
+        if rng.random() < 0.15:
+            plan += [f"disk_full={rng.choice([0.0001, 0.001])}"]
+        if rng.random() < 0.3:
+            plan += [f"clock_skew_ms={rng.choice([10, 100, 1000])}"]
         cfg["nemesis"] = ",".join(plan)
     cfg["workload"] = rng.choice(["write", "register"])
     # Long enough for several nemesis ticks: the nemesis starts with the client.
@@ -83,7 +89,7 @@ def random_config(rng, args):
 
 def count_nemesis_events(run_dir):
     """Faults the nemesis struck in a run, by kind (from the nodes' logs)."""
-    kinds = {"cut off": "partitions", "will crash": "crashes", "resetting": "resets", "fault point": "points"}
+    kinds = {"cut off": "partitions", "will crash": "crashes", "resetting": "resets", "fault point": "points", "disk": "disk"}
     counts = dict.fromkeys(kinds.values(), 0)
     for out in run_dir.glob("node-*/output.txt"):
         for line in out.read_text(errors="replace").splitlines():

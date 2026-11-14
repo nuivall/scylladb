@@ -95,6 +95,9 @@ struct raw_cql_test_config {
     std::string keyspace_options;
     // Register workload through LWT: conditional writes, SERIAL reads.
     bool lwt = false;
+    // Register workload: plain writes carry a client timestamp that grows
+    // with the value, so that skewed coordinator clocks cannot reorder them.
+    bool client_timestamps = false;
 };
 
 } // namespace perf
@@ -204,6 +207,7 @@ class raw_cql_connection {
     // The register workload's statements, when _registers.
     bool _registers = false;
     bool _lwt = false;
+    bool _client_timestamps = false;
     std::vector<sstring> _register_write_stmt_ids;
     std::vector<sstring> _register_read_stmt_ids;
 
@@ -473,18 +477,23 @@ public:
 
     // Executes a prepared statement with blob values and returns the RESULT payload.
     future<temporary_buffer<char>> execute_prepared_values(const sstring& id, std::initializer_list<std::string_view> values,
-            std::optional<uint16_t> consistency = {}) {
+            std::optional<uint16_t> consistency = {}, std::optional<int64_t> timestamp = {}) {
         auto stream = allocate_stream();
         frame_builder fb{stream};
         fb.write_string(id); // [short bytes]
         fb.write_short(consistency.value_or(_consistency));
-        // Flags: VALUES (0x01) | SKIP_METADATA (0x02) = 0x03
-        fb.write_byte(0x03);
+        // Flags: VALUES (0x01) | SKIP_METADATA (0x02) [| DEFAULT_TIMESTAMP (0x20)]
+        fb.write_byte(timestamp ? 0x23 : 0x03);
         fb.write_short(values.size());
         for (auto v : values) {
             // Value is [int len] + bytes.
             fb.write_int(v.size());
             fb.write_raw(v.data(), v.size());
+        }
+        if (timestamp) {
+            // [long] microseconds
+            fb.write_int(int32_t(uint64_t(*timestamp) >> 32));
+            fb.write_int(int32_t(uint64_t(*timestamp)));
         }
 
         auto f = co_await execute_request(stream, fb.finish(cql_binary_opcode::EXECUTE));
@@ -529,16 +538,20 @@ public:
         co_return off ? read_be<int32_t>(payload.get() + off) : -1;
     }
 
-    void set_registers(bool registers, bool lwt) {
+    void set_registers(bool registers, bool lwt, bool client_timestamps) {
         _registers = registers;
         _lwt = lwt;
+        _client_timestamps = client_timestamps;
     }
 
     // Register workload: writes a value to a partition's c0.  Returns false
     // if an LWT write was not applied.
     future<bool> write_register(unsigned table_idx, uint64_t seq, uint64_t value) {
         if (!_lwt) {
-            co_await execute_prepared_values(_register_write_stmt_ids[table_idx], {make_key(seq), make_key(value)});
+            // Above the server's timestamps of the population (2026 in
+            // microseconds is below 2^51).
+            auto ts = _client_timestamps ? std::optional<int64_t>((int64_t(1) << 52) + int64_t(value)) : std::nullopt;
+            co_await execute_prepared_values(_register_write_stmt_ids[table_idx], {make_key(seq), make_key(value)}, std::nullopt, ts);
             co_return true;
         }
         auto payload = co_await execute_prepared_values(_register_write_stmt_ids[table_idx], {make_key(value), make_key(seq)});
@@ -645,7 +658,7 @@ static std::unique_ptr<raw_cql_connection> make_connection(connected_socket cs, 
     sstring username = cfg.create_non_superuser ? sstring(non_superuser_name) : sstring(cfg.username);
     sstring password = cfg.create_non_superuser ? sstring(non_superuser_password) : sstring(cfg.password);
     auto c = std::make_unique<raw_cql_connection>(std::move(cs), username, password, cfg.use_prepared, cfg.consistency);
-    c->set_registers(cfg.workload == "register", cfg.lwt);
+    c->set_registers(cfg.workload == "register", cfg.lwt, cfg.client_timestamps);
     return c;
 }
 
@@ -1208,6 +1221,7 @@ std::function<int(int, char**)> perf_cql_raw(std::function<int(int, char**)> scy
             ("topology", bpo::value<std::string>()->default_value(""), "topology operations during the workload, as seconds:operation:host,... (operations: decommission)")
             ("keyspace-options", bpo::value<std::string>()->default_value(""), "appended to CREATE KEYSPACE, e.g. \"AND consistency = 'global'\"")
             ("lwt", bpo::value<bool>()->default_value(false), "register workload: write with LWT (UPDATE ... IF EXISTS) and read at SERIAL")
+            ("client-timestamps", bpo::value<bool>()->default_value(false), "register workload: plain writes carry client timestamps, increasing per register (for skewed server clocks)")
             ("coordinators", bpo::value<std::string>()->default_value(""), "with --remote-host, comma-separated hosts to send data operations to, one picked at random per connection (default: the remote host)");
         bpo::variables_map vm;
         bpo::store(bpo::command_line_parser(ac,av).options(opts_desc).allow_unregistered().run(), vm);
@@ -1231,6 +1245,7 @@ std::function<int(int, char**)> perf_cql_raw(std::function<int(int, char**)> scy
         c.verify = vm["verify"].as<bool>();
         c.keyspace_options = vm["keyspace-options"].as<std::string>();
         c.lwt = vm["lwt"].as<bool>();
+        c.client_timestamps = vm["client-timestamps"].as<bool>();
         if (auto ops = vm["topology"].as<std::string>(); !ops.empty()) {
             std::vector<std::string> items;
             boost::split(items, ops, boost::is_any_of(","));
