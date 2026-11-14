@@ -45,7 +45,7 @@ import subprocess
 import sys
 import time
 
-RECORD = struct.Struct("<BQ")  # stream, value -- see seastar/src/core/sim.cc
+RECORD = struct.Struct("<BQQq")  # stream, value, global seq, virtual ns -- see seastar/src/core/sim.cc
 STREAMS = ["tasks", "preempt", "smp", "io", "timers", "fault", "user", "schedule", "net", "nemesis"]
 CHAOS_LEVELS = [0, 0.1, 0.25, 0.5, 0.75, 1]
 
@@ -56,7 +56,7 @@ def read_log(path):
     counts = collections.Counter()
     out = []
     for i in range(0, len(data) - RECORD.size + 1, RECORD.size):
-        s, _ = RECORD.unpack_from(data, i)
+        s = RECORD.unpack_from(data, i)[0]
         out.append((STREAMS[s], counts[s]))
         counts[s] += 1
     return out
