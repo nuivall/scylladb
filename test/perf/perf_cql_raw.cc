@@ -667,6 +667,10 @@ struct register_state {
 // by shard index % smp::count: only that shard's writers touch it.
 static std::vector<register_state> registers;
 static std::atomic<uint64_t> stale_reads{0};
+// Acknowledged register writes and reads checked against them: a run under
+// faults where (almost) nothing was acknowledged proves nothing.
+static std::atomic<uint64_t> register_acks{0};
+static std::atomic<uint64_t> register_checks{0};
 
 static void check_register(const raw_cql_test_config& cfg, uint64_t idx, const register_state& r,
         std::optional<uint64_t> value, std::string_view when) {
@@ -677,6 +681,7 @@ static void check_register(const raw_cql_test_config& cfg, uint64_t idx, const r
         // A missing partition is the population check's business.
         return;
     }
+    ++register_checks;
     if (*value < r.acked || *value > r.attempted) {
         ++stale_reads;
         fmt::print(std::cerr, "STALE READ: table {} partition {} {}: read {}, acknowledged {}, attempted {}\n",
@@ -712,6 +717,7 @@ static future<> do_register_op(raw_cql_connection& c, const raw_cql_test_config&
         co_return;
     }
     r->acked = value;
+    ++register_acks;
     check_register(cfg, idx, *r, co_await c.read_register(table, key), "after its write");
 }
 
@@ -1138,6 +1144,10 @@ static void workload_main(const raw_cql_test_config& cfg, sharded<abort_source>*
     topology.get();
     aggregated_perf_results agg(results);
     std::cout << agg << std::endl;
+    if (cfg.workload == "register") {
+        fmt::print("Register: {} writes acknowledged, {} reads checked during the workload\n",
+                register_acks.load(), register_checks.load());
+    }
     if (cfg.verify && cfg.workload != "connect") {
         verify_population(cfg);
     } else if (stale_reads) {

@@ -28,13 +28,13 @@ import yaml
 
 HERE = pathlib.Path(__file__).resolve().parent
 
-# Error injections (utils/error_injection.hh) on paths a cluster under a
-# write workload runs, whose handlers throw -- not those that wait for a
-# message or abort.  Each fires on an entry with the given probability,
-# decided by the simulation (--sim-mode deterministic), so a run with
-# injections reproduces like any other.  Needs a build with error
-# injection (dev or debug).
-DEFAULT_INJECTIONS = [
+# Fault points (error injections, utils/error_injection.hh) on paths a
+# cluster under a write workload runs, whose handlers throw -- not those
+# that wait for a message or abort.  "faults=default" in --nemesis stands
+# for them.  The simulation decides when each fires, like every other
+# fault of the plan.  Needs a build with fault points (configure.py
+# --deterministic, or dev and debug builds).
+DEFAULT_FAULT_POINTS = [
     "table_seal_active_memtable_start_op",
     "table_seal_active_memtable_try_flush",
     "table_seal_active_memtable_add_memtable",
@@ -51,21 +51,23 @@ DEFAULT_INJECTIONS = [
 ]
 
 
-def parse_injections(spec, default_probability):
-    """name[:probability],... (or "default" for DEFAULT_INJECTIONS) as
-    error_injections_at_startup entries."""
-    out = []
-    for item in spec.split(","):
-        if not item:
-            continue
-        name, _, p = item.partition(":")
-        names = DEFAULT_INJECTIONS if name == "default" else [name]
-        for n in names:
-            out.append({"name": n, "probability": p or str(default_probability)})
-    return out
+def expand_fault_points(nemesis):
+    """--nemesis with "default" in its faults= list replaced by
+    DEFAULT_FAULT_POINTS."""
+    items = []
+    for item in nemesis.split(","):
+        key, _, value = item.partition("=")
+        if key == "faults":
+            points = []
+            for point in value.split(";"):
+                name, sep, p = point.partition(":")
+                points += [f"{n}{sep}{p}" for n in DEFAULT_FAULT_POINTS] if name == "default" else [point]
+            item = "faults=" + ";".join(points)
+        items.append(item)
+    return ",".join(items)
 
 
-def node_config(i, seeds, injections=(), experimental=()):
+def node_config(i, seeds, experimental=()):
     addr = f"127.0.0.{i + 1}"
     return {
         "cluster_name": "sim",
@@ -97,7 +99,6 @@ def node_config(i, seeds, injections=(), experimental=()):
         # node does not lose them: what the client's --verify checks.
         "commitlog_sync": "batch",
         "commitlog_sync_batch_window_in_ms": 1,
-        **({"error_injections_at_startup": list(injections)} if injections else {}),
         **({"experimental_features": list(experimental)} if experimental else {}),
     }
 
@@ -137,12 +138,10 @@ def main():
                              " (the nemesis spares it)")
     parser.add_argument("--no-client", action="store_true", help="only boot the cluster")
     parser.add_argument("--node-args", default="", help="extra arguments for every scylla node")
-    parser.add_argument("--nemesis", default="", help="faults to inject (see conductor.py --nemesis)")
-    parser.add_argument("--injections", default="",
-                        help="error injections to enable in every node, as name[:probability],...; \"default\""
-                             " stands for a set on common paths (see DEFAULT_INJECTIONS)")
-    parser.add_argument("--injection-probability", type=float, default=0.02,
-                        help="probability of injections given without one (default: %(default)s)")
+    parser.add_argument("--nemesis", default="",
+                        help="the fault plan, as key=value,... (see nemesis() in seastar/src/core/sim.cc):"
+                             " network partitions and resets, crashes, and fault points"
+                             " (faults=name[:p];..., \"default\" for DEFAULT_FAULT_POINTS, and fault_probability=p)")
     args = parser.parse_args()
 
     scylla = os.path.realpath(args.scylla)
@@ -160,12 +159,7 @@ def main():
     for i in range(servers):
         (run_dir / f"node-{i}").mkdir(parents=True, exist_ok=True)
         conf = run_dir / f"node-{i}" / "scylla.yaml"
-        injections = parse_injections(args.injections, args.injection_probability)
-        for inj in injections:
-            # Not while the node starts and joins: a failed join just ends
-            # the run (see utils/error_injection.hh).
-            inj.setdefault("after_ms", str(args.client_delay * 1000))
-        conf.write_text(yaml.safe_dump(node_config(i, seeds, injections, experimental)))
+        conf.write_text(yaml.safe_dump(node_config(i, seeds, experimental)))
         # A joiner sleeps (in virtual time) until it is due to join.
         delay = f"env SEASTAR_SIM_START_DELAY_MS={(args.client_delay + args.join_at) * 1000} " if i >= args.nodes else ""
         nodes.append(f"{delay}{scylla} --options-file {conf} {common} {args.node_args}")
@@ -193,7 +187,7 @@ def main():
     if args.seed is not None:
         cmd += ["--seed", str(args.seed)]
     if args.nemesis:
-        nemesis = args.nemesis
+        nemesis = expand_fault_points(args.nemesis)
         if not args.no_client and "targets=" not in nemesis:
             # Crash and cut off servers only: the client drives the workload.
             # Nor the node to decommission (a restart after it left fails)

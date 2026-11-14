@@ -848,6 +848,10 @@ arg_parser.add_argument('--perf-tests-debuginfo', action='store', dest='perf_tes
 arg_parser.add_argument('--sim-clock', dest='sim_clock', action=argparse.BooleanOptionalAction, default=True,
                         help='Build seastar with Seastar_SIM_CLOCK, so that --sim-mode deterministic can run on virtual'
                              ' time (docs/dev/deterministic-runtime.md); adds about 2ns to each clock read')
+arg_parser.add_argument('--deterministic', dest='deterministic', action='store_true', default=False,
+                        help='Build every selected mode for deterministic simulation (docs/dev/deterministic-runtime.md):'
+                             ' virtual time (implies --sim-clock) and Scylla\'s fault points (error injection), which'
+                             ' otherwise only dev and debug builds have, so that the simulation can fail them')
 arg_parser.add_argument('--split-dwarf', dest='split_dwarf', action='store_true', default=False,
                         help='use of split dwarf (https://gcc.gnu.org/wiki/DebugFission) to speed up linking')
 arg_parser.add_argument('--enable-alloc-failure-injector', dest='alloc_failure_injector', action='store_true', default=False,
@@ -2087,6 +2091,12 @@ if platform.machine() == 'x86_64':
 
 if args.time_trace:
     user_cflags += ' -ftime-trace'
+
+if args.deterministic:
+    args.sim_clock = True
+    for mode in modes.values():
+        if '-DSCYLLA_ENABLE_ERROR_INJECTION' not in mode['cxxflags'].split():
+            mode['cxxflags'] += ' -DSCYLLA_ENABLE_ERROR_INJECTION'
 
 for mode in modes:
     # Those flags are passed not only to Scylla objects, but also to libraries
@@ -3652,6 +3662,8 @@ def configure_using_cmake(args):
         'Scylla_TEST_TIMEOUT': args.test_timeout,
         'Scylla_TEST_REPEAT': args.test_repeat,
         'Scylla_ENABLE_LTO': 'ON' if args.lto else 'OFF',
+        'Scylla_DETERMINISTIC': 'ON' if args.deterministic else 'OFF',
+        'Scylla_SIM_CLOCK': 'ON' if args.sim_clock or args.deterministic else 'OFF',
         'Scylla_WITH_DEBUG_INFO' : 'ON' if args.debuginfo else 'OFF',
         'Scylla_USE_PRECOMPILED_HEADER': 'OFF' if args.disable_precompiled_header else 'ON',
     }

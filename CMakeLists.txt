@@ -172,6 +172,13 @@ else()
     # Lets --sim-mode deterministic run on virtual time
     # (docs/dev/deterministic-runtime.md).
     option(Scylla_SIM_CLOCK "Build seastar with Seastar_SIM_CLOCK" ON)
+    # Every mode for deterministic simulation: virtual time and Scylla's
+    # fault points (error injection).
+    option(Scylla_DETERMINISTIC "Build for deterministic simulation" OFF)
+    if(Scylla_DETERMINISTIC)
+        set(Scylla_SIM_CLOCK ON CACHE BOOL "" FORCE)
+        add_compile_definitions(SCYLLA_ENABLE_ERROR_INJECTION)
+    endif()
     set(Seastar_SIM_CLOCK ${Scylla_SIM_CLOCK} CACHE BOOL "" FORCE)
     # Match configure.py's build_seastar_shared_libs: Debug and Dev
     # build Seastar as a shared library, others build it static.

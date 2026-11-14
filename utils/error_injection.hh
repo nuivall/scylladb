@@ -151,20 +151,13 @@ class error_injection {
         condition_variable received_message_cv;
         error_injection_parameters parameters;
         sstring injection_name;
-        // If set, each entry fires with this probability, decided by the
-        // seeded seastar::sim fault stream, so runs are reproducible.
-        std::optional<double> probability;
-        // Simulation only: with the "after_ms" parameter, the injection
-        // fires only once this much virtual time has passed since it was
-        // enabled (e.g. not while the node starts and joins the cluster).
-        std::optional<int64_t> after_ms;
-        int64_t enabled_at_ns = seastar::sim::active() ? seastar::sim::virtual_now() : 0;
+        // Armed by the simulation's fault plan (see enable_fault_points()):
+        // fires when seastar::sim::fault() decides so, reproducibly.
+        bool simulated = false;
 
         explicit injection_shared_data(error_injection_parameters parameters, std::string_view injection_name)
             : parameters(std::move(parameters))
             , injection_name(injection_name)
-            , probability(get<double>("probability"))
-            , after_ms(get<int64_t>("after_ms"))
             {}
 
         template <typename T>
@@ -377,15 +370,10 @@ private:
         return &it->second;
     }
 
-    // An injection enabled with the "probability" parameter fires only on
-    // some entries; see injection_shared_data::probability.
+    // An injection armed by the simulation's fault plan fires only when the
+    // simulation decides so; see injection_shared_data::simulated.
     static bool fires(const injection_data& data) noexcept {
-        if (auto a = data.shared_data->after_ms; a && seastar::sim::active()
-                && seastar::sim::virtual_now() - data.shared_data->enabled_at_ns < *a * 1'000'000) {
-            return false;
-        }
-        auto p = data.shared_data->probability;
-        return !p || seastar::sim::chance(seastar::sim::stream::fault, *p);
+        return !data.shared_data->simulated || seastar::sim::fault(data.shared_data->injection_name);
     }
 
 public:
@@ -447,6 +435,16 @@ public:
         _enabled.emplace(name, std::move(data));
         errinj_logger.debug("Enabling injection {} \"{}\"",
                 one_shot? "one-shot ": "", injection_name);
+    }
+
+    // In a simulation, arms the fault points of its fault plan (the
+    // nemesis configuration, see seastar::sim::fault_points()): each fires
+    // when the simulation decides, from its seed.
+    void enable_fault_points() {
+        for (auto& name : seastar::sim::fault_points()) {
+            enable(name);
+            get_data(name)->shared_data->simulated = true;
+        }
     }
 
     void disable(const std::string_view& injection_name) {
@@ -724,6 +722,7 @@ public:
 
     [[gnu::always_inline]]
     void enable(const std::string_view& injection_name, const bool one_shot = false, error_injection_parameters parameters = {}) {}
+    void enable_fault_points() {}
 
     [[gnu::always_inline]]
     void disable(const std::string_view& injection_name) {}
