@@ -43,53 +43,80 @@ import time
 CLUSTER_FILE_SIZE = 192 << 20
 
 
-def start_nodes(run_dir, nodes, sim_args_for, nemesis=None):
-    shared = run_dir / "cluster.state"
-    shared.unlink(missing_ok=True)
-    with open(shared, "wb") as f:
-        f.truncate(CLUSTER_FILE_SIZE)
-    procs = []
-    for i, cmd in enumerate(nodes):
-        node_dir = run_dir / f"node-{i}"
-        node_dir.mkdir(parents=True, exist_ok=True)
-        argv = shlex.split(cmd) + sim_args_for(i) + [
-            "--sim-cluster", str(shared), "--sim-node", str(i), "--sim-nodes", str(len(nodes)),
-            "--network-stack", "sim"]
-        log = open(node_dir / "output.txt", "wb")
+# Exit status of a node the nemesis crashed (seastar/src/core/sim.cc); the
+# conductor restarts it.
+CRASH_EXIT = 77
+
+
+class Cluster:
+    """The node processes of a run; restarts crashed nodes."""
+
+    def __init__(self, run_dir, nodes, sim_args_for, nemesis):
+        self.run_dir = run_dir
+        self.nodes = nodes
+        self.sim_args_for = sim_args_for  # (node, incarnation) -> args
+        self.shared = run_dir / "cluster.state"
+        self.shared.unlink(missing_ok=True)
+        with open(self.shared, "wb") as f:
+            f.truncate(CLUSTER_FILE_SIZE)
         # Virtual time from the first clock read (see seastar/src/core/sim.cc).
-        env = dict(os.environ, SEASTAR_SIM_CLOCK="1")
+        self.env = dict(os.environ, SEASTAR_SIM_CLOCK="1")
         if nemesis:
             nemesis_file = run_dir / "nemesis.conf"
             nemesis_file.write_text("".join(f"{k}={v}\n" for k, v in sorted(nemesis.items())))
-            env["SEASTAR_SIM_NEMESIS"] = str(nemesis_file)
-        procs.append((subprocess.Popen(argv, cwd=node_dir, stdout=log, stderr=subprocess.STDOUT, env=env,
-                                       start_new_session=True), log, argv))
-    return procs
+            self.env["SEASTAR_SIM_NEMESIS"] = str(nemesis_file)
+        self.procs = [None] * len(nodes)
+        self.incarnation = [0] * len(nodes)
+        self.logs = []
+        for i in range(len(nodes)):
+            self.launch(i)
 
+    def launch(self, i):
+        node_dir = self.run_dir / f"node-{i}"
+        node_dir.mkdir(parents=True, exist_ok=True)
+        argv = shlex.split(self.nodes[i]) + self.sim_args_for(i, self.incarnation[i]) + [
+            "--sim-cluster", str(self.shared), "--sim-node", str(i), "--sim-nodes", str(len(self.nodes)),
+            "--network-stack", "sim"]
+        log = open(node_dir / "output.txt", "ab")
+        self.logs.append(log)
+        self.procs[i] = subprocess.Popen(argv, cwd=node_dir, stdout=log, stderr=subprocess.STDOUT, env=self.env,
+                                         start_new_session=True)
 
-def wait_nodes(procs, timeout):
-    deadline = time.monotonic() + timeout
-    codes = [None] * len(procs)
-    while any(c is None for c in codes):
-        for i, (p, _, _) in enumerate(procs):
-            if codes[i] is None:
-                codes[i] = p.poll()
-                if codes[i] not in (None, 0):
-                    # One node failed: the others would wait for it forever.
-                    for q, _, _ in procs:
-                        if q.poll() is None:
-                            os.killpg(q.pid, signal.SIGKILL)
-        if time.monotonic() > deadline:
-            for i, (p, _, _) in enumerate(procs):
-                if p.poll() is None:
-                    os.killpg(p.pid, signal.SIGKILL)
-                    codes[i] = "timeout"
-            break
-        time.sleep(0.05)
-    for p, log, _ in procs:
-        p.wait()
-        log.close()
-    return codes
+    def wait(self, timeout):
+        deadline = time.monotonic() + timeout
+        codes = [None] * len(self.procs)
+        restarts = 0
+        while any(c is None for c in codes):
+            for i, p in enumerate(self.procs):
+                if codes[i] is not None:
+                    continue
+                rc = p.poll()
+                if rc == CRASH_EXIT:
+                    self.incarnation[i] += 1
+                    restarts += 1
+                    self.launch(i)
+                elif rc is not None:
+                    codes[i] = rc
+                    if rc != 0:
+                        # One node failed: the others would wait for it forever.
+                        self.kill()
+            if time.monotonic() > deadline:
+                for i, p in enumerate(self.procs):
+                    if p.poll() is None:
+                        codes[i] = "timeout"
+                self.kill()
+                break
+            time.sleep(0.02)
+        for p in self.procs:
+            p.wait()
+        for log in self.logs:
+            log.close()
+        return codes, restarts
+
+    def kill(self):
+        for q in self.procs:
+            if q.poll() is None:
+                os.killpg(q.pid, signal.SIGKILL)
 
 
 def main():
@@ -102,7 +129,8 @@ def main():
     parser.add_argument("--timeout", type=float, default=600, help="seconds before the cluster is killed")
     parser.add_argument("--nemesis", default="",
                         help="faults to inject, as key=value,... (interval_ms, partition, partition_min_ms,"
-                             " partition_max_ms, reset); see seastar/src/core/sim.cc")
+                             " partition_max_ms, reset, crash, down_min_ms, down_max_ms); see"
+                             " seastar/src/core/sim.cc")
     args = parser.parse_args()
 
     if args.replay:
@@ -112,10 +140,8 @@ def main():
         nemesis = manifest.get("nemesis", {})
         run_dir = pathlib.Path(args.run_dir or f"{old}.replay").resolve()
         run_dir.mkdir(parents=True, exist_ok=True)
-        repro = [old / f"node-{i}.repro" for i in range(len(nodes))]
-
-        def sim_args_for(i):
-            return ["--sim-repro", str(repro[i]), "--sim-repro-out", str(run_dir / f"node-{i}.repro")]
+        def sim_args_for(i, k):
+            return ["--sim-repro", str(old / f"node-{i}.{k}.repro"), "--sim-repro-out", str(run_dir / f"node-{i}.{k}.repro")]
     else:
         if not args.node or not args.run_dir:
             parser.error("give --node for every node and --run-dir, or --replay")
@@ -127,19 +153,22 @@ def main():
         (run_dir / "cluster.json").write_text(json.dumps({"nodes": nodes, "seed": seed, "chaos": args.chaos,
                                                           "nemesis": nemesis}, indent=2))
 
-        def sim_args_for(i):
+        def sim_args_for(i, k):
             return ["--sim-mode", "deterministic", "--sim-seed", str(seed), "--sim-chaos", str(args.chaos),
-                    "--sim-repro-out", str(run_dir / f"node-{i}.repro")]
+                    "--sim-repro-out", str(run_dir / f"node-{i}.{k}.repro")]
         print(f"cluster seed {seed}, chaos {args.chaos}, {len(nodes)} nodes, run dir {run_dir}")
 
-    procs = start_nodes(run_dir, nodes, sim_args_for, nemesis)
-    codes = wait_nodes(procs, args.timeout)
+    cluster = Cluster(run_dir, nodes, sim_args_for, nemesis)
+    codes, restarts = cluster.wait(args.timeout)
     ok = all(c == 0 for c in codes)
+    if restarts:
+        print(f"{restarts} node restarts after crashes")
     for i, c in enumerate(codes):
         print(f"node {i}: exit {c}, output {run_dir / f'node-{i}' / 'output.txt'}")
     if not args.replay:
         (run_dir / "cluster.json").write_text(json.dumps(
-            {"nodes": nodes, "seed": seed, "chaos": args.chaos, "nemesis": nemesis, "exit": codes}, indent=2))
+            {"nodes": nodes, "seed": seed, "chaos": args.chaos, "nemesis": nemesis, "exit": codes,
+             "restarts": restarts}, indent=2))
     print("OK" if ok else "FAILED", f"(replay with: {sys.argv[0]} --replay {run_dir})" if not args.replay else "")
     return 0 if ok else 1
 
