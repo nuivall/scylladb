@@ -150,6 +150,9 @@ def replay(args):
     manifest = json.loads((run_dir / "cluster.json").read_text())
     if "inputs" not in manifest:
         sys.exit(f"{run_dir}: recorded by an older conductor.py, which cannot replay it exactly")
+    if manifest.get("run_dir") != str(run_dir):
+        # The node command lines and the paths the nodes see name it.
+        sys.exit(f"{run_dir}: the run was recorded in {manifest.get('run_dir')}; replay it there")
     orig = run_dir.with_name(run_dir.name + ".orig")
     out = run_dir.with_name(run_dir.name + ".replay")
     if orig.exists():
@@ -159,15 +162,18 @@ def replay(args):
     run_dir.rename(orig)
     try:
         run_dir.mkdir()
+        # Plain copies: shutil's may reflink, and a file with shared
+        # extents is not the same to the file system (XFS, for one,
+        # requires coarser direct I/O alignment for it).
         for f in manifest["inputs"]:
             (run_dir / f).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(orig / f, run_dir / f)
+            (run_dir / f).write_bytes((orig / f).read_bytes())
 
         def write_input(i, k, path):
             recorded = orig / f"node-{i}.{k}.repro"
             if not recorded.exists():
                 raise RuntimeError(f"the original run has no {recorded.name}: node {i} restarted more often")
-            shutil.copyfile(recorded, path)
+            path.write_bytes(recorded.read_bytes())
 
         cluster = Cluster(run_dir, manifest["nodes"], write_input, manifest.get("nemesis", {}),
                           manifest.get("ends_cluster"))
@@ -216,7 +222,8 @@ def main():
     run_dir = pathlib.Path(args.run_dir).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
     manifest = {"nodes": nodes, "seed": seed, "chaos": args.chaos, "fault_probability": args.fault_probability,
-                "nemesis": nemesis, "ends_cluster": args.ends_cluster, "inputs": run_files(run_dir)}
+                "nemesis": nemesis, "ends_cluster": args.ends_cluster, "inputs": run_files(run_dir),
+                "run_dir": str(run_dir)}
     (run_dir / "cluster.json").write_text(json.dumps(manifest, indent=2))
 
     def write_input(i, k, path):
