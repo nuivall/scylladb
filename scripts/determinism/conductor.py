@@ -152,6 +152,9 @@ def run_files(run_dir):
 def replay(args):
     run_dir = pathlib.Path(args.replay).resolve()
     manifest = json.loads((run_dir / "cluster.json").read_text())
+    if "failed" in manifest and manifest["failed"] is not None and not all(
+            (run_dir / f"node-{i}.0.repro").exists() for i in range(len(manifest["nodes"]))):
+        sys.exit(f"{run_dir}: the run failed before every node started; nothing to replay")
     if "inputs" not in manifest:
         sys.exit(f"{run_dir}: recorded by an older conductor.py, which cannot replay it exactly")
     if manifest.get("run_dir") != str(run_dir):
