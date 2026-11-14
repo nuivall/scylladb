@@ -25,6 +25,7 @@ Example:
 """
 
 import argparse
+import array
 import json
 import os
 import pathlib
@@ -121,32 +122,60 @@ def run_coverage(run_dir):
 
 class Virgin:
     """The edges and hit-count buckets all runs so far reached, as AFL's
-    virgin map: a run is interesting if it reaches a new one."""
+    virgin map, and how many runs reached each edge."""
+
+    # A new hit-count bucket counts only on an edge this few runs reached:
+    # on the others, nearly every run differs somewhere.
+    RARE = 2
 
     def __init__(self, path, scylla):
         self.path = path
+        self.hits_path = path.with_suffix(".hits")
         self.build = path.with_suffix(".build")
         # Edge indexes are those of one binary.
         build = str(pathlib.Path(scylla).resolve().stat().st_mtime_ns)
         same = self.build.exists() and self.build.read_text() == build
         self.bits = bytearray(path.read_bytes()) if same and path.exists() else bytearray()
+        self.hits = array.array("I")
+        if same and self.hits_path.exists():
+            self.hits.frombytes(self.hits_path.read_bytes())
         self.build.write_text(build)
 
     def merge(self, edges):
-        """Adds a run's coverage; returns how many new edge buckets it had."""
-        new = 0
+        """Adds a run's coverage.  Returns the edges no run reached before,
+        and how many new buckets it reached on rare edges."""
         if edges:
             top = max(edges) + 1
             if len(self.bits) < top:
                 self.bits.extend(bytes(top - len(self.bits)))
+            if len(self.hits) < top:
+                self.hits.extend([0] * (top - len(self.hits)))
+        new_edges = []
+        rare_buckets = 0
         for index, bits in edges.items():
-            fresh = bits & ~self.bits[index]
-            if fresh:
-                new += bin(fresh).count("1")
-                self.bits[index] |= fresh
-        if new:
-            self.path.write_bytes(self.bits)
-        return new
+            old = self.bits[index]
+            if not old:
+                new_edges.append(index)
+            elif bits & ~old and self.hits[index] <= self.RARE:
+                rare_buckets += bin(bits & ~old).count("1")
+            self.bits[index] = old | bits
+            self.hits[index] += 1
+        self.path.write_bytes(self.bits)
+        self.hits_path.write_bytes(self.hits.tobytes())
+        return new_edges, rare_buckets
+
+    def rarity(self, covers):
+        """How rare the rarest of these edges still is: the fewest runs that
+        reached one of them."""
+        return min((self.hits[e] for e in covers if e < len(self.hits)), default=1)
+
+
+def pick_parent(corpus, virgin, rng):
+    """A corpus entry to mutate, favouring those that first reached edges
+    few runs have reached since (AFL favours the entries covering rare
+    edges): the frontier of the exploration."""
+    weights = [1.0 / virgin.rarity(c.get("covers", [])) for c in corpus]
+    return rng.choices(corpus, weights=weights)[0]
 
 
 def decision_counts(run_dir):
@@ -177,6 +206,7 @@ def mutate_decisions(parent, rng):
     child["overrides"] = overrides
     child["parent"] = parent["seed"]
     child.pop("decisions", None)
+    child.pop("covers", None)
     return child
 
 
@@ -207,7 +237,7 @@ def mutate(parent, rng, args):
     if not child["client_seconds"]:
         child.pop("joiners", None)
         child.pop("join_at", None)
-    for k in ("parent", "decisions", "overrides"):
+    for k in ("parent", "decisions", "overrides", "covers"):
         child.pop(k, None)
     child["parent"] = parent["seed"]
     return child
@@ -287,7 +317,7 @@ def main():
     corpus = [json.loads(line) for line in corpus_file.read_text().splitlines()] if corpus_file.exists() else []
     for n in range(args.runs):
         if args.guided and corpus and rng.random() < 0.6:
-            parent = rng.choice(corpus)
+            parent = pick_parent(corpus, virgin, rng)
             # Mostly AFL-style decision flips; sometimes another setting.
             cfg = mutate_decisions(parent, rng) if parent.get("decisions") and rng.random() < 0.7 \
                 else mutate(parent, rng, args)
@@ -324,15 +354,19 @@ def main():
         edges = run_coverage(run_dir)
         if not edges and args.guided and n == 0:
             print("no edge coverage: the build was not configured with --sim-coverage; runs are random")
-        new = virgin.merge(edges)
+        new_edges, rare_buckets = virgin.merge(edges)
+        new = len(new_edges) + rare_buckets
         if new:
-            entry_cfg = dict(cfg, decisions=decision_counts(run_dir))
+            # A sample of the edges it reached first, to tell later how rare
+            # they still are.
+            covers = new_edges[:: max(1, len(new_edges) // 64)][:64]
+            entry_cfg = dict(cfg, decisions=decision_counts(run_dir), covers=covers)
             corpus.append(entry_cfg)
             with open(corpus_file, "a") as f:
                 f.write(json.dumps(entry_cfg) + "\n")
         entry = dict(cfg, verdict=verdict, exit=manifest.get("exit"),
                      server_exits=sum(1 for c in (manifest.get("exit") or [])[:-1] if isinstance(c, int) and c > 0), restarts=manifest.get("restarts"),
-                     faults=faults, edges=len(edges), new_edges=new, seconds=round(elapsed, 1), run_dir=str(run_dir))
+                     faults=faults, edges=len(edges), new_edges=len(new_edges), rare_buckets=rare_buckets, seconds=round(elapsed, 1), run_dir=str(run_dir))
         if verdict not in ("ok", "inconclusive", "fault-abort"):
             rp = subprocess.run([sys.executable, str(HERE / "conductor.py"), "--replay", str(run_dir),
                                  "--timeout", str(args.timeout)], capture_output=True, text=True)
@@ -344,7 +378,7 @@ def main():
         print(f"[{n + 1}/{args.runs}] {verdict} seed={cfg['seed']} nodes={cfg['nodes']} chaos={cfg['chaos']}"
               f" nemesis={'yes' if 'nemesis' in cfg else 'no'} {cfg['workload']}/{cfg.get('consistency', 'quorum')}"
               f"{' decommission' if 'decommission_at' in cfg else ''}{' join' if 'joiners' in cfg else ''}"
-              f" faults={sum(faults.values())} edges={len(edges)} new={new} restarts={manifest.get('restarts')} {elapsed:.0f}s {entry.get('replay', '')}", flush=True)
+              f" faults={sum(faults.values())} edges={len(edges)} new={len(new_edges)}+{rare_buckets} restarts={manifest.get('restarts')} {elapsed:.0f}s {entry.get('replay', '')}", flush=True)
     return 0
 
 
