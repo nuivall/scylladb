@@ -137,6 +137,14 @@ topology (`DEFAULT_FAULT_POINTS`).  No fault of the plan strikes before
 the cluster has formed), and every fault is logged as a `nemesis:` line,
 which the explorer counts.
 
+The plan's storage and clock faults need no fault points: `disk_error=p`
+fails a storage I/O of a target node with EIO, `disk_full=p` a write with
+ENOSPC (the sim backend does not execute it), and `clock_skew_ms=N` puts
+each node's wall clock off by up to N ms (from the seed and the node;
+monotonic time stays shared).  Under skew the register workload writes with
+client timestamps, as coordinators' timestamps may then reorder a
+register's writes legitimately.
+
 Fault points are compiled in by `configure.py --deterministic`, which
 builds every selected mode (release included) for simulation: virtual time
 and fault points.  Without it only dev and debug builds have fault points,
