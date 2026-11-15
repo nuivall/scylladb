@@ -35,7 +35,6 @@ import concurrent.futures
 import json
 import pathlib
 import random
-import shutil
 import struct
 import subprocess
 import sys
