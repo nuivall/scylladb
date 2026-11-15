@@ -419,6 +419,16 @@ def pytest_collection_modifyitems(items: list[pytest.Item], config: pytest.Confi
     items.sort(key=sort_key)
 
 
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_call(item: pytest.Item) -> None:
+    # Checkpointing a running test (scripts/determinism/test_branch.py): it
+    # waits for this marker, the start of the test's body, to time the
+    # checkpoint from.
+    marker = os.environ.get("SCYLLA_TEST_BRANCH_MARKER")
+    if marker:
+        pathlib.Path(marker).write_text(item.nodeid + "\n")
+
+
 def pytest_sessionstart(session: pytest.Session) -> None:
     if session.config.getoption("--collect-only"):
         return
@@ -938,6 +948,11 @@ def _make_service_logger(logger_name: str, log_file: pathlib.Path) -> logging.Lo
 
 @universalasync.async_to_sync_wraps
 async def start_3rd_party_services(tempdir_base: pathlib.Path, toxiproxy_byte_limit: int):
+    # SCYLLA_TEST_NO_SERVICES=1: none of these (LDAP, toxiproxy, the S3
+    # mocks and proxy), e.g. to checkpoint a whole test session with CRIU
+    # (scripts/determinism/test_branch.py); the tests that use them fail.
+    if os.environ.get("SCYLLA_TEST_NO_SERVICES"):
+        return
     hosts = HostRegistry()
 
     finalize = start_ldap(

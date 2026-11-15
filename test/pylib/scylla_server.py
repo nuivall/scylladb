@@ -945,6 +945,11 @@ class ScyllaServer:
             self.exe,
             *(self.cmdline_options if cmdline_options_override is None else cmdline_options_override),
             *sim_chaos_options(self.sim_seed, self.exe),
+            # A session that scripts/determinism/test_branch.py checkpoints:
+            # CRIU cannot restore the polls the AIO and io_uring backends
+            # keep in the kernel (restored nodes would never see their
+            # sockets ready); epoll's state it restores.
+            *(["--reactor-backend", "epoll"] if os.environ.get("SCYLLA_TEST_BRANCH_MARKER") else []),
             cwd=self.workdir,
             stderr=self.log_file,
             stdout=self.log_file,
