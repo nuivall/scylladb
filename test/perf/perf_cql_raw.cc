@@ -1253,7 +1253,17 @@ class mixed_workload {
     struct conn {
         std::unique_ptr<raw_cql_connection> c;
         sstring read, del, scan, counter_write, counter_read;
+        socket_address coordinator;
     };
+    // MIXED_TRACE=1: one line per counter operation, for debugging.
+    const bool _trace = std::getenv("MIXED_TRACE") != nullptr;
+
+    void trace(conn& k, unsigned w, std::string_view what) const {
+        if (_trace) {
+            fmt::print("TRACE {} w{} {} {}\n", std::chrono::steady_clock::now().time_since_epoch().count(), w,
+                    k.coordinator, what);
+        }
+    }
 
 public:
     explicit mixed_workload(const raw_cql_test_config& cfg)
@@ -1299,8 +1309,10 @@ public:
 
 private:
     future<conn> connect_one() {
-        auto cs = co_await connect(pick_coordinator(_cfg));
+        auto addr = pick_coordinator(_cfg);
+        auto cs = co_await connect(addr);
         conn k{make_connection(std::move(cs), _cfg)};
+        k.coordinator = addr;
         std::exception_ptr ep;
         try {
             co_await k.c->startup();
@@ -1501,8 +1513,15 @@ private:
             _counters[idx].attempted += delta;
             sstring d(sstring::initialized_later(), 8);
             write_be<int64_t>(d.begin(), delta);
-            co_await k.c->execute_prepared_values(k.counter_write, {d, make_key(idx)}, std::optional<uint16_t>(0x0004));
+            trace(k, w, fmt::format("counter {} +{} starts", idx, delta));
+            try {
+                co_await k.c->execute_prepared_values(k.counter_write, {d, make_key(idx)}, std::optional<uint16_t>(0x0004));
+            } catch (...) {
+                trace(k, w, fmt::format("counter {} +{} failed: {}", idx, delta, std::current_exception()));
+                throw;
+            }
             _counters[idx].acked += delta;
+            trace(k, w, fmt::format("counter {} +{} acked, sum {}", idx, delta, _counters[idx].acked));
             break;
         }
         case counter_read: {
@@ -1512,6 +1531,7 @@ private:
                     std::optional<uint16_t>(0x0004)), 1);
             int64_t v = rows.empty() || !rows[0][0] || rows[0][0]->size() != 8 ? 0 : read_be<int64_t>(rows[0][0]->data());
             auto hi = _counters[idx].attempted;
+            trace(k, w, fmt::format("counter {} read {} (acked at start {}, attempted {})", idx, v, lo, hi));
             ++_checks;
             if (v < lo || v > hi) {
                 ++stale_reads;

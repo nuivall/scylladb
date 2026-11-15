@@ -67,7 +67,7 @@ def expand_fault_points(nemesis):
     return ",".join(items)
 
 
-def node_config(i, seeds, experimental=()):
+def node_config(i, seeds, experimental=(), racks=1):
     addr = f"127.0.0.{i + 1}"
     return {
         "cluster_name": "sim",
@@ -100,6 +100,8 @@ def node_config(i, seeds, experimental=()):
         "commitlog_sync": "batch",
         "commitlog_sync_batch_window_in_ms": 1,
         **({"experimental_features": list(experimental)} if experimental else {}),
+        # Racks from conf/cassandra-rackdc.properties (see main()).
+        **({"endpoint_snitch": "GossipingPropertyFileSnitch"} if racks > 1 else {}),
     }
 
 
@@ -132,6 +134,8 @@ def main():
                              " so that the nemesis has time to strike")
     parser.add_argument("--lwt", action="store_true",
                         help="register workload through LWT: conditional writes, SERIAL reads")
+    parser.add_argument("--racks", type=int, default=1,
+                        help="put node i in rack i %% RACKS (default: all in one rack)")
     parser.add_argument("--tablets", action="store_true",
                         help="the client's keyspace on tablets (by default the server's default, vnodes)")
     parser.add_argument("--strong", action="store_true",
@@ -166,7 +170,12 @@ def main():
     for i in range(servers):
         (run_dir / f"node-{i}").mkdir(parents=True, exist_ok=True)
         conf = run_dir / f"node-{i}" / "scylla.yaml"
-        conf.write_text(yaml.safe_dump(node_config(i, seeds, experimental)))
+        conf.write_text(yaml.safe_dump(node_config(i, seeds, experimental, args.racks)))
+        if args.racks > 1:
+            # Read from the node's working directory (no SCYLLA_CONF).
+            (run_dir / f"node-{i}" / "conf").mkdir(exist_ok=True)
+            (run_dir / f"node-{i}" / "conf" / "cassandra-rackdc.properties").write_text(
+                f"dc=datacenter1\nrack=rack{i % args.racks}\n")
         # A joiner sleeps (in virtual time) until it is due to join.
         delay = f"env SEASTAR_SIM_START_DELAY_MS={(args.client_delay + args.join_at) * 1000} " if i >= args.nodes else ""
         nodes.append(f"{delay}{scylla} --options-file {conf} {common} {args.node_args}")
