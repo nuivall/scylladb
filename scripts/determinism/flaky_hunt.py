@@ -25,6 +25,7 @@ import json
 import os
 import pathlib
 import random
+import re
 import subprocess
 import sys
 import time
@@ -41,8 +42,13 @@ def list_test_files(mode, paths):
 
 
 def run_round(args, name, tests, chaos_spec):
-    """Runs the tests through test.py; returns {test id: (outcome, message)}."""
+    """Runs the tests through test.py; returns {test id: (outcome, message)}.
+    With --resume, a round whose report exists is read, not run again."""
     tmp = pathlib.Path(args.work_dir) / f"round-{name}"
+    if args.resume and list(tmp.glob("report/*.xml")):
+        results = parse_round(tmp)
+        print(f"round {name}: {len(results)} cases (from an earlier run)", flush=True)
+        return results
     env = dict(os.environ)
     env.pop("SCYLLA_TEST_SIM_CHAOS", None)
     if chaos_spec:
@@ -52,6 +58,13 @@ def run_round(args, name, tests, chaos_spec):
     t0 = time.monotonic()
     with open(pathlib.Path(args.work_dir) / f"round-{name}.log", "w") as log:
         subprocess.run(cmd, cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT)
+    results = parse_round(tmp)
+    print(f"round {name}: {len(results)} cases, "
+          f"{sum(1 for o, _ in results.values() if o == 'failed')} failed, {time.monotonic() - t0:.0f}s", flush=True)
+    return results
+
+
+def parse_round(tmp):
     results = {}
     for xml in tmp.glob("report/*.xml"):
         for case in ET.parse(xml).getroot().iter("testcase"):
@@ -66,8 +79,6 @@ def run_round(args, name, tests, chaos_spec):
                 results[test_id] = ("failed", msg[:2000])
             else:
                 results[test_id] = ("passed", "")
-    print(f"round {name}: {len(results)} cases, "
-          f"{sum(1 for o, _ in results.values() if o == 'failed')} failed, {time.monotonic() - t0:.0f}s", flush=True)
     return results
 
 
@@ -89,6 +100,7 @@ def main():
     parser.add_argument("--retries", type=int, default=3, help="reruns of each chaos-only failure with its seed")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--timeout", type=int, default=1800)
+    parser.add_argument("--resume", action="store_true", help="reuse the rounds an earlier run finished")
     args = parser.parse_args()
 
     work = pathlib.Path(args.work_dir)
@@ -117,7 +129,10 @@ def main():
     for test_id, failures in sorted(suspects.items()):
         seed = failures[0]["seed"]
         test = test_id.split("::")[0].replace(".", "/")
-        node = f"test/{test}.py::{test_id.split('::', 1)[1]}"
+        # test.py names cases <name>.<mode>.<repeat>; pytest wants <name>.
+        name = test_id.split("::", 1)[1]
+        name = re.sub(rf"\.{re.escape(args.mode)}\.\d+$", "", name)
+        node = f"test/{test}.py::{name}"
         again = [run_round(args, f"retry-{len(report)}-{k}", [node], f"{seed}:{args.chaos}").get(test_id, ("missing", ""))[0]
                  for k in range(args.retries)]
         plain = [run_round(args, f"plain-{len(report)}-{k}", [node], None).get(test_id, ("missing", ""))[0]
