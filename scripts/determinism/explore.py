@@ -251,13 +251,38 @@ def mutate(parent, rng, args):
 INJECTED_ERROR = re.compile(r"storage_io_error|Input/output error|No space left|[Ii]nject|bad_alloc")
 
 
-def classify(run_dir):
+# Bugs already known (signature in a server log, verdict): a run that hits
+# one is labelled known:<issue>, not reported as new.
+KNOWN_BUGS = [
+    (re.compile(r"sc_state_machine - couldn't find schema for table"), "known:sc-schema-version (SCYLLADB-6021, PR 32912)"),
+]
+# Stale reads of counters on tablets with more replicas than racks (rack
+# counter ids, replica/table.cc): see findings, not reported upstream yet.
+KNOWN_COUNTER = "known:counter-ids-by-rack"
+
+
+def known_bug(run_dir, codes):
+    for i in range(len(codes) - 1):
+        text = (run_dir / f"node-{i}" / "output.txt").read_text(errors="replace")
+        for pattern, label in KNOWN_BUGS:
+            if pattern.search(text):
+                return label
+    return None
+
+
+def classify(run_dir, cfg=None):
     manifest = json.loads((run_dir / "cluster.json").read_text())
     codes = manifest.get("exit", [])
     client = (run_dir / f"node-{len(codes) - 1}" / "output.txt").read_text(errors="replace") if codes else ""
+    if (label := known_bug(run_dir, codes)):
+        return label, manifest
     if "DATA LOSS" in client:
         return "data-loss", manifest
     if "STALE READ" in client:
+        if re.search(r"STALE READ: table", client) is None:
+            # Only counters: the known counter bug, when its conditions hold.
+            if cfg and cfg.get("tablets") and cfg.get("racks", 1) < 3:
+                return KNOWN_COUNTER, manifest
         return "stale-read", manifest
     m = re.search(r"Register: (\d+) writes acknowledged", client)
     if m and int(m.group(1)) < 100 and manifest.get("failed") is None:
@@ -269,6 +294,14 @@ def classify(run_dir):
     # an assertion, a segfault): a bug, whatever the faults.  One that
     # exited with an error code reacted to the faults (e.g. it cannot start
     # on a failing disk); the client's oracles judge the data.
+    for i in range(len(codes) - 1):
+        if isinstance(codes[i], int) and codes[i] < 0 and codes[i] != -9:
+            lines = (run_dir / f"node-{i}" / "output.txt").read_text(errors="replace").splitlines()
+            abort = next((k for k in range(len(lines) - 1, -1, -1) if lines[k].startswith("Aborting")), len(lines))
+            context = "\n".join(lines[max(0, abort - 15):abort + 1])
+            injected = any("nemesis: disk" in line or "nemesis: fault point" in line for line in lines)
+            if not (injected and INJECTED_ERROR.search(context)):
+                return "crash", manifest
     failed = manifest.get("failed")
     if failed is not None and failed < len(codes) - 1 and isinstance(codes[failed], int) and codes[failed] < 0:
         lines = (run_dir / f"node-{failed}" / "output.txt").read_text(errors="replace").splitlines()
@@ -362,7 +395,11 @@ def main():
             cmd += ["--tablets"]
         if cfg.get("racks", 1) > 1:
             cmd += ["--racks", str(cfg["racks"])]
-        if cfg["workload"] == "mixed" and cfg.get("tablets") and cfg.get("racks", 1) < 3:
+        if cfg["workload"] == "mixed" and cfg.get("consistency") == "strong":
+            # Known: schema changes under traffic abort SC replicas
+            # (SCYLLADB-6021); look for other SC bugs meanwhile.
+            cmd += ["--client-mix", "schema=0"]
+        elif cfg["workload"] == "mixed" and cfg.get("tablets") and cfg.get("racks", 1) < 3:
             # Known: counters on tablets lose increments when a rack has
             # more than one replica (rack-based counter ids, see
             # replica/table.cc); do not let it drown everything else.
@@ -386,7 +423,7 @@ def main():
         keep = False
         for salt, out_dir in outcomes:
             ocfg = dict(cfg, branch_at_ms=branching, branch_salt=salt) if salt is not None else cfg
-            verdict, manifest = classify(out_dir)
+            verdict, manifest = classify(out_dir, ocfg)
             faults = count_nemesis_events(out_dir)
             edges = run_coverage(out_dir)
             if not edges and args.guided and n == 0:
@@ -405,7 +442,7 @@ def main():
                          restarts=manifest.get("restarts"), faults=faults, edges=len(edges),
                          new_edges=len(new_edges), rare_buckets=rare_buckets,
                          seconds=round(elapsed / len(outcomes), 1), run_dir=str(run_dir))
-            if verdict not in ("ok", "inconclusive", "fault-abort"):
+            if verdict not in ("ok", "inconclusive", "fault-abort") and not verdict.startswith("known:"):
                 keep = True
                 replay_cmd = [sys.executable, str(HERE / "conductor.py"), "--replay", str(run_dir),
                               "--timeout", str(args.timeout)]
