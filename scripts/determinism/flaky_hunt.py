@@ -92,7 +92,8 @@ def test_file_of(test_id):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("paths", nargs="+", help="test files or directories (as test.py takes them)")
+    parser.add_argument("paths", nargs="*", help="test files or directories (as test.py takes them)")
+    parser.add_argument("--ids-file", help="run these test ids (file::name, one per line) instead of the paths")
     parser.add_argument("--mode", default="release")
     parser.add_argument("--work-dir", required=True)
     parser.add_argument("--sample", type=int, default=0, help="a random sample of this many test files (0: all)")
@@ -109,7 +110,10 @@ def main():
 
     work = pathlib.Path(args.work_dir)
     work.mkdir(parents=True, exist_ok=True)
-    files = list_test_files(args.mode, args.paths)
+    if args.ids_file:
+        files = [line.strip() for line in pathlib.Path(args.ids_file).read_text().splitlines() if line.strip()]
+    else:
+        files = list_test_files(args.mode, args.paths)
     if args.sample and args.sample < len(files):
         files = sorted(random.Random(args.rng_seed).sample(files, args.sample))
     (work / "tests.txt").write_text("".join(f + "\n" for f in files))
