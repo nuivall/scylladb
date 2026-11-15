@@ -227,8 +227,15 @@ def known_bug(run_dir, codes):
 
 
 def classify(run_dir, cfg=None):
-    manifest = json.loads((run_dir / "cluster.json").read_text())
-    codes = manifest.get("exit", [])
+    try:
+        manifest = json.loads((run_dir / "cluster.json").read_text())
+    except (OSError, ValueError):
+        manifest = {}
+    if not manifest.get("exit"):
+        # The conductor did not finish the run (see conductor.log): never
+        # counted as passing.
+        return "harness-error", manifest
+    codes = manifest["exit"]
     client = (run_dir / f"node-{len(codes) - 1}" / "output.txt").read_text(errors="replace") if codes else ""
     if (label := known_bug(run_dir, codes)):
         return label, manifest
@@ -341,7 +348,9 @@ def main():
         if branching is not None:
             cmd += ["--branch-at-ms", str(branching), "--branches", str(args.branches_per_run)]
         t0 = time.monotonic()
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # The conductor's own output, to tell why when it fails.
+        with open(run_dir.with_name(run_dir.name + ".conductor.log"), "w") as log:
+            subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT)
         elapsed = time.monotonic() - t0
         # The outcomes to judge: the run, or each of its branches.
         branches_dir = run_dir.with_name(run_dir.name + ".branches")
@@ -389,6 +398,7 @@ def main():
         if not keep:
             for d in (run_dir, run_dir.with_name(run_dir.name + ".snap"), branches_dir):
                 shutil.rmtree(d, ignore_errors=True)
+            run_dir.with_name(run_dir.name + ".conductor.log").unlink(missing_ok=True)
     return 0
 
 
