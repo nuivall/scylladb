@@ -302,8 +302,6 @@ enable_initial_error_injections(const db::config& cfg) {
         for (const auto& inj : cfg.error_injections_at_startup()) {
             injector.enable(inj.name, inj.one_shot, inj.parameters);
         }
-        // A simulation's fault plan arms fault points too.
-        injector.enable_fault_points();
     });
 }
 #endif

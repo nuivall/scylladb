@@ -850,8 +850,7 @@ arg_parser.add_argument('--sim-clock', dest='sim_clock', action=argparse.Boolean
                              ' time (docs/dev/deterministic-runtime.md); adds about 2ns to each clock read')
 arg_parser.add_argument('--deterministic', dest='deterministic', action='store_true', default=False,
                         help='Build every selected mode for deterministic simulation (docs/dev/deterministic-runtime.md):'
-                             ' virtual time (implies --sim-clock) and Scylla\'s fault points (error injection), which'
-                             ' otherwise only dev and debug builds have, so that the simulation can fail them')
+                             ' virtual time (implies --sim-clock)')
 arg_parser.add_argument('--sim-coverage', dest='sim_coverage', action='store_true', default=False,
                         help='Implies --deterministic, and instruments Scylla\'s code for edge coverage'
                              ' (-fsanitize-coverage=inline-8bit-counters), which guides'
@@ -2103,9 +2102,6 @@ if args.sim_coverage:
 
 if args.deterministic:
     args.sim_clock = True
-    for mode in modes.values():
-        if '-DSCYLLA_ENABLE_ERROR_INJECTION' not in mode['cxxflags'].split():
-            mode['cxxflags'] += ' -DSCYLLA_ENABLE_ERROR_INJECTION'
 
 for mode in modes:
     # Those flags are passed not only to Scylla objects, but also to libraries

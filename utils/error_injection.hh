@@ -16,7 +16,6 @@
 #include <seastar/core/smp.hh>
 #include <seastar/core/condition-variable.hh>
 #include <seastar/core/on_internal_error.hh>
-#include <seastar/core/sim.hh>
 #include <seastar/util/defer.hh>
 #include "seastarx.hh"
 
@@ -151,9 +150,6 @@ class error_injection {
         condition_variable received_message_cv;
         error_injection_parameters parameters;
         sstring injection_name;
-        // Armed by the simulation's fault plan (see enable_fault_points()):
-        // fires when seastar::sim::fault() decides so, reproducibly.
-        bool simulated = false;
 
         explicit injection_shared_data(error_injection_parameters parameters, std::string_view injection_name)
             : parameters(std::move(parameters))
@@ -370,12 +366,6 @@ private:
         return &it->second;
     }
 
-    // An injection armed by the simulation's fault plan fires only when the
-    // simulation decides so; see injection_shared_data::simulated.
-    static bool fires(const injection_data& data) noexcept {
-        return !data.shared_data->simulated || seastar::sim::fault(data.shared_data->injection_name);
-    }
-
 public:
     // \brief Returns true iff the injection is enabled.
     // \param name error injection name to check
@@ -419,9 +409,6 @@ public:
             return false;
         }
         auto* data = get_data(name);
-        if (!fires(*data)) {
-            return false;
-        }
         ++data->shared_data->enter_count;
         if (is_one_shot(name)) {
             disable(name);
@@ -435,16 +422,6 @@ public:
         _enabled.emplace(name, std::move(data));
         errinj_logger.debug("Enabling injection {} \"{}\"",
                 one_shot? "one-shot ": "", injection_name);
-    }
-
-    // In a simulation, arms the fault points of its fault plan (the
-    // nemesis configuration, see seastar::sim::fault_points()): each fires
-    // when the simulation decides, from its seed.
-    void enable_fault_points() {
-        for (auto& name : seastar::sim::fault_points()) {
-            enable(name);
-            get_data(name)->shared_data->simulated = true;
-        }
     }
 
     void disable(const std::string_view& injection_name) {
@@ -571,9 +548,6 @@ public:
         if (data->is_ongoing_oneshot()) {
             // There is ongoing one-shot injection, so this one is not triggered.
             // It is not removed from _enabled to keep the data associated with the injection as long as it is needed.
-            co_return;
-        }
-        if (!fires(*data)) {
             co_return;
         }
 
@@ -722,7 +696,6 @@ public:
 
     [[gnu::always_inline]]
     void enable(const std::string_view& injection_name, const bool one_shot = false, error_injection_parameters parameters = {}) {}
-    void enable_fault_points() {}
 
     [[gnu::always_inline]]
     void disable(const std::string_view& injection_name) {}
