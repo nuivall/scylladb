@@ -118,21 +118,26 @@ class Cluster:
                                          stderr=subprocess.STDOUT, env=env,
                                          start_new_session=True, preexec_fn=no_aslr)
 
-    def wait(self, timeout):
+    def wait(self, timeout, until=None):
         """Returns the exit codes, the number of restarts, and the node whose
-        failure ended the run (None if none failed)."""
+        failure ended the run (None if none failed).  With `until`, returns
+        None as soon as until() holds, leaving the nodes running (crashed ones
+        are restarted meanwhile, as in a whole run)."""
         try:
-            return self._wait(timeout)
+            return self._wait(timeout, until)
         except BaseException:
             self.kill()
             raise
 
-    def _wait(self, timeout):
+    def _wait(self, timeout, until):
         deadline = time.monotonic() + timeout
         codes = [None] * len(self.procs)
         restarts = 0
         failed = None
         while any(c is None for c in codes):
+            # Checked before the pass over the nodes, so that a node that
+            # crashed is restarted first (and not left a zombie).
+            stop = until is not None and until()
             for i, p in enumerate(self.procs):
                 if codes[i] is not None:
                     continue
@@ -157,6 +162,8 @@ class Cluster:
                     if failed is None and ((rc < 0 and not self.released(i)) or (rc != 0 and i == self.ends_cluster)):
                         failed = i
                         self.kill()
+            if stop and failed is None:
+                return None
             if time.monotonic() > deadline:
                 for i, p in enumerate(self.procs):
                     if p.poll() is None:
@@ -176,7 +183,9 @@ class Cluster:
         with open(self.run_dir / f"node-{i}" / "output.txt", "rb") as f:
             f.seek(0, os.SEEK_END)
             f.seek(max(0, f.tell() - 65536))
-            return f"node {i} exits".encode() in f.read()
+            # Only the current incarnation's output (after its command line).
+            tail = f.read().rpartition(b"command used:")[2]
+            return f"node {i} exits".encode() in tail
 
     def kill(self):
         for q in self.procs:
@@ -269,12 +278,26 @@ def run_branches(args, run_dir, nodes, write_input, nemesis, manifest):
     libc = ctypes.CDLL(None, use_errno=True)
     libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
     cluster = Cluster(run_dir, nodes, write_input, nemesis, args.ends_cluster, extra_env=env)
-    deadline = time.monotonic() + args.timeout
-    while not frozen.exists():
-        if all(p.poll() is not None for p in cluster.procs) or time.monotonic() > deadline:
-            print("the run ended before the branch point")
-            return [cluster.wait(args.timeout)]
-        time.sleep(0.02)
+    # Up to the branch point the nemesis may crash nodes: wait restarts them.
+    ended = cluster.wait(args.timeout, until=frozen.exists)
+    if ended is not None:
+        print("the run ended before the branch point")
+        return [ended]
+    # A node may give up its turn just before it exits: let such a crash
+    # land, and restart it, before the checkpoint (a pass over the nodes).
+    # A node that gave up its place (an exit, an abort) may still be dying,
+    # e.g. writing a core: wait for it.
+    time.sleep(0.5)
+    for i, p in enumerate(cluster.procs):
+        if p.poll() is None and cluster.released(i):
+            p.wait()
+    cluster.wait(args.timeout, until=lambda: True)
+    if any(p.poll() is not None for p in cluster.procs):
+        # A node left the run (an exit) before the branch point: a checkpoint
+        # of the rest could not be restored as a cluster.  No branches.
+        print("a node exited before the branch point; running without branches")
+        branch_file.write_text("salt 0\n")
+        return [cluster.wait(args.timeout)]
     # Every node waits: dump them, and the files they use.
     t0 = time.monotonic()
     pids = [p.pid for p in cluster.procs]
