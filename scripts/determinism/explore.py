@@ -5,16 +5,17 @@
 # SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
 #
 """Explore simulated Scylla clusters: run scylla_cluster.py over and over
-with random seeds, chaos levels, cluster sizes, workloads and fault plans
-(network faults, crashes, fault points), and keep the runs that fail.
+with random seeds, chaos levels (timing only: task order, preemption,
+delivery, timer jitter, network latency -- no faults), cluster sizes,
+workloads and topology changes, and keep the runs that fail.
 
 Every run is deterministic, so a failure is a reproducer: it is replayed
 right away (conductor.py --replay) to confirm, and its run directory is
 kept.  Passing runs are deleted.  One line of JSON per run goes to
 <work dir>/results.jsonl.
 
-A run fails when a node exits with an error (an abort, an assertion), the
-client finds acknowledged data missing (DATA LOSS) or a read returning an
+A run fails when a node dies or exits with an error (with no faults
+injected, any is a finding), the client finds acknowledged data missing (DATA LOSS) or a read returning an
 older value than the last acknowledged write (STALE READ), or the cluster
 does not finish in time.
 
@@ -27,7 +28,6 @@ Example:
 import argparse
 import array
 import json
-import os
 import pathlib
 import random
 import re
@@ -46,37 +46,9 @@ def random_config(rng, args):
         "chaos": rng.choice([0, 0.25, 0.5, 0.5, 1]),
         "nodes": nodes,
     }
-    if rng.random() < args.nemesis_share:
-        # Network faults, crashes and fault points: at least one kind.
-        while True:
-            partition, reset, crash = (rng.choice([0, 0.1, 0.2, 0.4]), rng.choice([0, 0.1, 0.3]),
-                                       rng.choice([0, 0.05, 0.15, 0.3]))
-            points = args.fault_points and rng.random() < 0.5
-            if partition or reset or crash or points:
-                break
-        plan = [
-            f"interval_ms={rng.choice([500, 1000, 2000, 5000])}",
-            f"partition={partition}",
-            "partition_min_ms=100",
-            f"partition_max_ms={rng.choice([1000, 5000, 20000])}",
-            f"reset={reset}",
-            f"crash={crash}",
-            "down_min_ms=200",
-            f"down_max_ms={rng.choice([2000, 10000, 30000])}",
-        ]
-        if points:
-            plan += ["faults=default", f"fault_probability={rng.choice([0.005, 0.02, 0.05, 0.1])}"]
-        if rng.random() < 0.25:
-            plan += [f"disk_error={rng.choice([0.02, 0.05, 0.1])}"]
-        if rng.random() < 0.15:
-            plan += [f"disk_full={rng.choice([0.02, 0.05, 0.1])}"]
-        if rng.random() < 0.3:
-            plan += [f"clock_skew_ms={rng.choice([10, 100, 1000])}"]
-        cfg["nemesis"] = ",".join(plan)
     # Mostly realistic traffic (see mixed_workload in perf_cql_raw.cc).
     cfg["workload"] = rng.choice(["mixed", "mixed", "mixed", "register", "write"])
-    # Long enough for several nemesis ticks: the nemesis starts with the client.
-    cfg["client_seconds"] = rng.choice([30, 60, 120]) if "nemesis" in cfg else rng.choice([0, 30])
+    cfg["client_seconds"] = rng.choice([0, 30, 60, 120])
     if cfg["workload"] in ("register", "mixed"):
         cfg["consistency"] = rng.choice(["quorum", "quorum", "lwt", "strong"])
     if cfg["client_seconds"]:
@@ -97,22 +69,9 @@ def random_config(rng, args):
     return cfg
 
 
-def count_nemesis_events(run_dir):
-    """Faults the nemesis struck in a run, by kind (from the nodes' logs)."""
-    kinds = {"cut off": "partitions", "will crash": "crashes", "resetting": "resets", "fault point": "points", "disk": "disk"}
-    counts = dict.fromkeys(kinds.values(), 0)
-    for out in run_dir.glob("node-*/output.txt"):
-        for line in out.read_text(errors="replace").splitlines():
-            if "nemesis:" in line:
-                for key, kind in kinds.items():
-                    if key in line:
-                        counts[kind] += 1
-    return counts
-
-
 def run_coverage(run_dir):
     """The edge coverage of a run: {edge index: AFL hit-count bucket bits},
-    merged over its nodes and their incarnations (see write_coverage() in
+    merged over its nodes (see write_coverage() in
     seastar/src/core/sim.cc; needs a build configured with --sim-coverage)."""
     edges = {}
     for path in run_dir.glob("node-*.cov"):
@@ -182,8 +141,8 @@ def pick_parent(corpus, virgin, rng):
 
 
 def decision_counts(run_dir):
-    """{node: {stream: decisions}} of the first incarnations' shard 0, from
-    their repro files: where a mutation can override a decision."""
+    """{node: {stream: decisions}} of the nodes' shard 0, from their repro
+    files: where a mutation can override a decision."""
     counts = {}
     for path in run_dir.glob("node-*.0.repro"):
         node = int(path.name.split(".")[0].split("-")[1])
@@ -210,6 +169,8 @@ def mutate_decisions(parent, rng):
     child["parent"] = parent["seed"]
     child.pop("decisions", None)
     child.pop("covers", None)
+    # A corpus entry of an older explorer may have a fault plan: no faults now.
+    child.pop("nemesis", None)
     return child
 
 
@@ -219,7 +180,7 @@ def mutate(parent, rng, args):
     fresh = random_config(rng, args)
     child = dict(parent)
     child["seed"] = fresh["seed"]
-    key = rng.choice([k for k in fresh if k != "seed"] + ["nemesis", "decommission_at", "joiners"])
+    key = rng.choice([k for k in fresh if k != "seed"] + ["decommission_at", "joiners"])
     if key in fresh:
         child[key] = fresh[key]
         if key == "joiners":
@@ -240,15 +201,10 @@ def mutate(parent, rng, args):
     if not child["client_seconds"]:
         child.pop("joiners", None)
         child.pop("join_at", None)
-    for k in ("parent", "decisions", "overrides", "covers"):
+    for k in ("parent", "decisions", "overrides", "covers", "nemesis"):
         child.pop(k, None)
     child["parent"] = parent["seed"]
     return child
-
-
-# What the injected faults throw: storage I/O errors, and the fault
-# points' exceptions (see DEFAULT_FAULT_POINTS in scylla_cluster.py).
-INJECTED_ERROR = re.compile(r"storage_io_error|Input/output error|No space left|[Ii]nject|bad_alloc")
 
 
 # Bugs already known (signature in a server log, verdict): a run that hits
@@ -284,44 +240,20 @@ def classify(run_dir, cfg=None):
             if cfg and cfg.get("tablets") and cfg.get("racks", 1) < 3:
                 return KNOWN_COUNTER, manifest
         return "stale-read", manifest
-    m = re.search(r"Register: (\d+) writes acknowledged", client)
-    if m and int(m.group(1)) < 100 and manifest.get("failed") is None:
-        # Faults left the workload (almost) nothing acknowledged to check.
-        return "inconclusive", manifest
     if any(c == "timeout" for c in codes):
         return "hang", manifest
-    # A server killed by a signal crashed (an abort on an internal error or
-    # an assertion, a segfault): a bug, whatever the faults.  One that
-    # exited with an error code reacted to the faults (e.g. it cannot start
-    # on a failing disk); the client's oracles judge the data.
+    # No faults are injected: a server that dies (an abort on an internal
+    # error or an assertion, a segfault; -9 is the conductor stopping the
+    # others after a failure) or exits with an error is a finding.
     for i in range(len(codes) - 1):
         if isinstance(codes[i], int) and codes[i] < 0 and codes[i] != -9:
-            lines = (run_dir / f"node-{i}" / "output.txt").read_text(errors="replace").splitlines()
-            abort = next((k for k in range(len(lines) - 1, -1, -1) if lines[k].startswith("Aborting")), len(lines))
-            context = "\n".join(lines[max(0, abort - 15):abort + 1])
-            injected = any("nemesis: disk" in line or "nemesis: fault point" in line for line in lines)
-            if not (injected and INJECTED_ERROR.search(context)):
-                return "crash", manifest
-    failed = manifest.get("failed")
-    if failed is not None and failed < len(codes) - 1 and isinstance(codes[failed], int) and codes[failed] < 0:
-        lines = (run_dir / f"node-{failed}" / "output.txt").read_text(errors="replace").splitlines()
-        abort = next((k for k in range(len(lines) - 1, -1, -1) if lines[k].startswith("Aborting")), len(lines))
-        context = "\n".join(lines[max(0, abort - 15):abort + 1])
-        injected = any("nemesis: disk" in line or "nemesis: fault point" in line for line in lines)
-        if injected and INJECTED_ERROR.search(context):
-            # A deliberate abort on an injected error, e.g. the commit log
-            # failing its sync at shutdown: Scylla stops rather than risk
-            # its data.
-            return "fault-abort", manifest
+            return "crash", manifest
+    if manifest.get("failed") is not None and isinstance(codes[manifest["failed"]], int) \
+            and codes[manifest["failed"]] < 0 and manifest["failed"] < len(codes) - 1:
         return "crash", manifest
+    if any(isinstance(c, int) and c > 0 for c in codes[:-1]):
+        return "server-exit", manifest
     if manifest.get("failed") is not None:
-        isolated = any("Shutting down communications due to I/O errors" in
-                       (run_dir / f"node-{i}" / "output.txt").read_text(errors="replace")
-                       for i in range(len(codes) - 1))
-        if isolated or any(isinstance(c, int) and c > 0 for c in codes[:-1]):
-            # The client gave up with servers down: exited, or cut off
-            # after an injected disk fault "until operator intervention".
-            return "inconclusive", manifest
         return "failed", manifest
     return "ok", manifest
 
@@ -332,10 +264,6 @@ def main():
     parser.add_argument("--work-dir", required=True)
     parser.add_argument("--runs", type=int, default=10)
     parser.add_argument("--rng-seed", type=int, default=None, help="seed of the choice of configurations")
-    parser.add_argument("--nemesis-share", type=float, default=0.8, help="share of runs with a nemesis")
-    parser.add_argument("--no-fault-points", dest="fault_points", action="store_false",
-                        help="no fault points in the fault plans (for a build without them: configure.py"
-                             " --deterministic, or dev and debug builds have them)")
     parser.add_argument("--timeout", type=float, default=3600)
     parser.add_argument("--no-guided", dest="guided", action="store_false",
                         help="only random configurations; by default half of the runs mutate a configuration"
@@ -386,8 +314,6 @@ def main():
         cmd = [sys.executable, str(HERE / "scylla_cluster.py"), "--scylla", args.scylla, "--nodes", str(cfg["nodes"]),
                "--seed", str(cfg["seed"]), "--chaos", str(cfg["chaos"]), "--run-dir", str(run_dir),
                "--timeout", str(args.timeout)]
-        if "nemesis" in cfg:
-            cmd += ["--nemesis", cfg["nemesis"]]
         cmd += ["--client-workload", cfg["workload"]]
         if cfg["client_seconds"]:
             cmd += ["--client-seconds", str(cfg["client_seconds"])]
@@ -426,7 +352,6 @@ def main():
         for salt, out_dir in outcomes:
             ocfg = dict(cfg, branch_at_ms=branching, branch_salt=salt) if salt is not None else cfg
             verdict, manifest = classify(out_dir, ocfg)
-            faults = count_nemesis_events(out_dir)
             edges = run_coverage(out_dir)
             if not edges and args.guided and n == 0:
                 print("no edge coverage: the build was not configured with --sim-coverage; runs are random")
@@ -441,10 +366,10 @@ def main():
                     f.write(json.dumps(entry_cfg) + "\n")
             entry = dict(ocfg, verdict=verdict, exit=manifest.get("exit"),
                          server_exits=sum(1 for c in (manifest.get("exit") or [])[:-1] if isinstance(c, int) and c > 0),
-                         restarts=manifest.get("restarts"), faults=faults, edges=len(edges),
+                         edges=len(edges),
                          new_edges=len(new_edges), rare_buckets=rare_buckets,
                          seconds=round(elapsed / len(outcomes), 1), run_dir=str(run_dir))
-            finding = verdict not in ("ok", "inconclusive", "fault-abort") and not verdict.startswith("known:")
+            finding = verdict != "ok" and not verdict.startswith("known:")
             if finding or args.replay_all:
                 keep = keep or finding
                 replay_cmd = [sys.executable, str(HERE / "conductor.py"), "--replay", str(run_dir),
@@ -457,10 +382,10 @@ def main():
                 f.write(json.dumps(entry) + "\n")
             label = f" branch {salt}@{branching}ms" if salt is not None else ""
             print(f"[{n + 1}/{args.runs}]{label} {verdict} seed={cfg['seed']} nodes={cfg['nodes']} chaos={cfg['chaos']}"
-                  f" nemesis={'yes' if 'nemesis' in cfg else 'no'} {cfg['workload']}/{cfg.get('consistency', 'quorum')}"
+                  f" {cfg['workload']}/{cfg.get('consistency', 'quorum')}"
                   f"{' decommission' if 'decommission_at' in cfg else ''}{' join' if 'joiners' in cfg else ''}"
-                  f" faults={sum(faults.values())} edges={len(edges)} new={len(new_edges)}+{rare_buckets}"
-                  f" restarts={manifest.get('restarts')} {elapsed / len(outcomes):.0f}s {entry.get('replay', '')}", flush=True)
+                  f" edges={len(edges)} new={len(new_edges)}+{rare_buckets}"
+                  f" {elapsed / len(outcomes):.0f}s {entry.get('replay', '')}", flush=True)
         if not keep:
             for d in (run_dir, run_dir.with_name(run_dir.name + ".snap"), branches_dir):
                 shutil.rmtree(d, ignore_errors=True)

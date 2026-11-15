@@ -4,11 +4,11 @@
 #
 # SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
 #
-"""Coverage-guided exploration of schedules and faults.
+"""Coverage-guided exploration of schedules.
 
 Runs a seastar program in --sim-mode deterministic again and again, each
 time with a different stream of decisions (task order, preemption, I/O and
-message delivery, timer jitter, fault injection; see
+message delivery, timer jitter; see
 docs/dev/deterministic-runtime.md), in the style of AFL:
 
 * every run is described by a repro file (seed, chaos level, build, and
@@ -46,6 +46,8 @@ import sys
 import time
 
 RECORD = struct.Struct("<BQQqQ")  # stream, value, global seq, virtual ns, free memory -- see seastar/src/core/sim.cc
+# As seastar names them; "fault" and "nemesis" are unused (no faults any more), kept so that the
+# stream numbers do not change.
 STREAMS = ["tasks", "preempt", "smp", "io", "timers", "fault", "user", "schedule", "net", "nemesis"]
 CHAOS_LEVELS = [0, 0.1, 0.25, 0.5, 0.75, 1]
 

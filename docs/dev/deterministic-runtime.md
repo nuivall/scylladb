@@ -1,22 +1,22 @@
 # Deterministic runtime mode (experimental)
 
 Goal: exploratory testing of Scylla in the style of FoundationDB simulation,
-Redpanda R2 and Antithesis.  The space of timings and faults is searched
-(at random or AFL style), and every run can be reproduced exactly.
+Redpanda R2 and Antithesis.  The space of timings is searched (at random or
+AFL style) under workloads whose results are checked by oracles, and every
+run can be reproduced exactly.  The simulation injects no faults: chaos
+changes timing only, so whatever fails is a finding.
 
 ## Status
 
 Implemented: the seastar decision source and `--sim-mode deterministic`
 (virtual time, `sim` reactor backend, shard pacer, ordered startup and
 shutdown, chaos levels); simulated clusters of several processes with a
-simulated network and a nemesis (partitions, connection resets, crashes
-and restarts); repro files; seeded Scylla RNGs; probabilistic error
-injections; the determinism checker and the fuzzer.
+simulated network; repro files; seeded Scylla RNGs; the determinism checker
+and the fuzzer.
 
 Verified reproducible: a release-mode Scylla cluster of 3 nodes and a
 `perf-cql-raw` client (12 of 12 runs with identical decision hashes, and
-replays), also under the nemesis (8 seeds with 3 to 7 crash-restarts each,
-all replays exact); `randomized_nemesis_test`; seastar's `sim_workload`
+replays); `randomized_nemesis_test`; seastar's `sim_workload`
 (up to 4 shards), `sim_bugs` and `sim_net`.
 
 ## Decisions
@@ -24,7 +24,7 @@ all replays exact); `randomized_nemesis_test`; seastar's `sim_workload`
 Every choice the runtime makes for testing goes through a per-shard
 decision source in seastar (`seastar::sim`).  Choice points draw from
 named streams, each with its own generator derived from
-`(seed, shard, stream, node, incarnation)`:
+`(seed, shard, stream, node)`:
 
 | stream     | what it decides                                           |
 |------------|-----------------------------------------------------------|
@@ -33,11 +33,11 @@ named streams, each with its own generator derived from
 | `smp`      | whether to deliver cross-shard messages on this poll      |
 | `io`       | virtual latency of a storage I/O; reaping on this poll    |
 | `timers`   | extra delay of an armed timer                             |
-| `fault`    | whether a fault point (e.g. an error injection) fires     |
+| `fault`    | unused (no faults; kept so stream numbers do not change)  |
 | `user`     | application randomness (`utils::random_seed()`), OS entropy |
 | `schedule` | which shard of the simulation runs next                   |
 | `net`      | simulated network: delivery latency                       |
-| `nemesis`  | simulated cluster: which faults to inject, and when       |
+| `nemesis`  | unused (no faults; kept so stream numbers do not change)  |
 
 Never add a perturbation that reads the real clock, `std::random_device`
 or an unseeded RNG: it would make runs irreproducible.
@@ -72,6 +72,9 @@ The chaos level `C` in [0, 1] scales the perturbations: at 0 tasks run in
 FIFO order and preemption is rare; at 1 every new task is shuffled,
 preemption comes within a few checks, and cross-shard delivery, I/O
 reaping and timers are delayed often.  Every level is deterministic.
+Chaos is timing only -- task order, preemption points, cross-shard and I/O
+delivery, timer jitter, and network latency in the simulated network --
+never a fault: nothing fails on purpose.
 
 Events from outside the simulation (a real file descriptor becoming ready,
 another thread waking a shard or freeing its memory, every shard waiting
@@ -108,47 +111,15 @@ configuration of a Scylla cluster and a `perf-cql-raw` client and runs
 them under the conductor:
 
     scripts/determinism/scylla_cluster.py --scylla build/release/scylla \
-        --nodes 3 --seed 1 --run-dir /tmp/sc \
-        --nemesis interval_ms=2000,partition=0.2,reset=0.2,crash=0.15
+        --nodes 3 --seed 1 --run-dir /tmp/sc
     scripts/determinism/conductor.py --replay /tmp/sc
 
-The **nemesis** (`--nemesis`, see `nemesis()` in seastar/src/core/sim.cc)
-runs the run's fault plan, the one place all faults are configured.  It
-ticks at decided virtual times and may cut a node off from the others
-(data and connects are held until the partition heals), reset a
-connection, or crash a node: the node exits at its next turn (exit status
-77), the conductor restarts it, and the simulation waits at the decided
-restart time until it is back.  Each incarnation of a node has its own
-seeds and repro file (`node-i.k.repro`), and a crashed incarnation's
-hashes are recorded and checked too.  `targets=N` limits crashes and
-partitions to nodes below N (the servers; `scylla_cluster.py` sets it).
 When the client exits (`--ends-cluster`), the other nodes stop at their
 next turns.  A node that exits on its own (`exit`, `_exit`) gives up its
 place in the pacer.
 
-The plan also lists **fault points**: places in the application that can
-fail on purpose, i.e. Scylla's error injections (`utils/error_injection.hh`).
-`faults=name[:p];...` arms them on every node at startup, and each time one
-is reached `sim::fault()` decides, from the `fault` stream, whether it fires
-(with chance `p`, default `fault_probability`).  `scylla_cluster.py`
-expands `faults=default` to points on the write path, flushes, gossip and
-topology (`DEFAULT_FAULT_POINTS`).  No fault of the plan strikes before
-`start_ms` (`scylla_cluster.py` sets it to when the client starts, after
-the cluster has formed), and every fault is logged as a `nemesis:` line,
-which the explorer counts.
-
-The plan's storage and clock faults need no fault points: `disk_error=p`
-fails a storage I/O of a target node with EIO, `disk_full=p` a write with
-ENOSPC (the sim backend does not execute it), and `clock_skew_ms=N` puts
-each node's wall clock off by up to N ms (from the seed and the node;
-monotonic time stays shared).  Under skew the register workload writes with
-client timestamps, as coordinators' timestamps may then reorder a
-register's writes legitimately.
-
-Fault points are compiled in by `configure.py --deterministic`, which
-builds every selected mode (release included) for simulation: virtual time
-and fault points.  Without it only dev and debug builds have fault points,
-and release builds compile them to nothing.
+`configure.py --deterministic` builds every selected mode (release
+included) for simulation, i.e. with virtual time.
 
 Topology changes run during the workload: `--joiners N --join-at S` start
 servers that wait (in virtual time, `SEASTAR_SIM_START_DELAY_MS`) and join
@@ -165,28 +136,27 @@ attempted one (a failed or timed-out write may or may not have been
 applied); each writer reads back after its write, and every register is
 read at the end.  Anything else is a STALE READ: lost or resurrected
 writes, reads that miss a quorum write.  `--client-seconds S` runs the
-workload for S virtual seconds rather than a number of operations, so that
-the nemesis, which starts with the client, has time to strike.
+workload for S virtual seconds rather than a number of operations.
 
 `--lwt` runs the register workload through LWT (conditional writes,
 SERIAL reads); `--strong` on strongly consistent tables (keyspace
 `consistency = 'global'`).  The client reports how many writes were
-acknowledged and reads checked; the explorer calls a run where faults left
-next to nothing to check inconclusive.
+acknowledged and reads checked.
 
 ## Exploring
 
 * `scripts/determinism/explore.py` runs `scylla_cluster.py` with random
-  seeds, chaos levels, cluster sizes, workloads, consistency levels,
-  topology changes and fault plans, replays every failure to confirm it,
-  keeps its run
-  directory, and logs each run (with the faults the nemesis struck) to
-  `results.jsonl`.
+  seeds, chaos levels, cluster sizes, workloads, consistency levels and
+  topology changes, replays every failure to confirm it (`--replay-all`:
+  every run and branch, to measure reproducibility), keeps its run
+  directory, and logs each run to `results.jsonl`.  With no faults, a
+  server that dies or exits with an error is a finding, as are DATA LOSS,
+  STALE READ and a hang.
 * The explorer is guided by edge coverage, as AFL is.  `configure.py
   --sim-coverage` (implies `--deterministic`) compiles Scylla's code with
   `-fsanitize-coverage=inline-8bit-counters`; each node writes, at exit,
   the edges it took with the AFL bucket of their hit counts
-  (`node-i.k.cov`, see `write_coverage()` in seastar/src/core/sim.cc).  A
+  (`node-i.0.cov`, see `write_coverage()` in seastar/src/core/sim.cc).  A
   run that reaches an edge or bucket no earlier run reached joins the
   corpus (`corpus.jsonl`, the virgin map in `virgin.bin`).  Most guided
   runs replay a corpus entry with a few decisions overridden
