@@ -7,11 +7,13 @@
 """Branch a running Python test: run one test under plain pytest (no xdist,
 no LDAP, toxiproxy or S3 services: SCYLLA_TEST_NO_SERVICES), checkpoint
 the whole session with CRIU -- pytest, the driver's connections, the
-Scylla nodes -- a while after the test's body starts, let the original
-finish (branch 0), then restore the checkpoint once per further branch and
-let it finish again.  The setup (cluster start) runs once; each branch
-re-runs only the rest of the test, under chaos (the nodes' timing, and so
-the branches, differ from run to run).
+Scylla nodes -- a while after the test's body starts (which ends that
+session), then restore the checkpoint once per branch and let it finish.
+The setup (cluster start) runs once; each branch re-runs only the rest of
+the test.  Under chaos (--chaos), branch b's nodes mix salt b into their
+decisions as soon as they are restored (branch 0 is the plain
+continuation), so the branches explore different stalls, slow networks and
+interleavings from the same state.
 
     sudo is used for criu (restoring established TCP connections needs
     CAP_NET_ADMIN).
@@ -154,7 +156,13 @@ def main():
     run = work / "run"          # everything the session writes, at fixed paths
     (run / "sys-tmp").mkdir(parents=True)
     marker = work / "test-started"
+    # Chaos-mode nodes read the branch's salt from here (see
+    # poll_chaos_branch() in seastar/src/core/sim.cc): restored branches
+    # take different chaos decisions from the checkpoint on.
+    salt_file = work / "branch-salt"
+    salt_file.write_text("salt 0\n")
     env = dict(os.environ, SCYLLA_TEST_NO_SERVICES="1", SCYLLA_TEST_BRANCH_MARKER=str(marker),
+               SEASTAR_SIM_BRANCH_FILE=str(salt_file),
                TMPDIR=str(run / "sys-tmp"))
     env.pop("SCYLLA_TEST_SIM_CHAOS", None)
     if args.chaos:
@@ -162,7 +170,7 @@ def main():
     # test.py's venv (see _ensure_running_under_uv() in test.py).
     venv = sorted(REPO.glob("build/test-dependencies/*/bin/python"))
     cmd = [str(venv[0]) if venv else sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-n0", f"--mode={args.mode}",
-           f"--tmpdir={run / 'tmp'}", f"--junit-xml={run / 'junit.xml'}", "-rf", args.test]
+           f"--tmpdir={run / 'tmp'}", f"--junit-xml={run / 'junit.xml'}", "-rf", "--save-log-on-success", args.test]
     with open(run / "pytest.log", "w") as log:
         proc = subprocess.Popen(cmd, cwd=REPO, env=env, stdin=subprocess.DEVNULL, stdout=log,
                                 stderr=subprocess.STDOUT, start_new_session=True)
@@ -207,6 +215,7 @@ def main():
         for f in shm:
             subprocess.run(["sudo", "cp", "-a", str(snap / "shm" / f), "/dev/shm/"], check=True)
         drop_sockets(run)
+        salt_file.write_text(f"salt {b}\n")
         r = subprocess.run(CRIU + ["restore", "-d", "-D", str(snap / "images"), "-o", f"restore-{b}.log", "-v4"])
         if r.returncode:
             results.append({"branch": b, "outcome": "restore failed"})
