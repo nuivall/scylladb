@@ -295,9 +295,20 @@ def run_branches(args, run_dir, nodes, write_input, nemesis, manifest):
     if any(p.poll() is not None for p in cluster.procs):
         # A node left the run (an exit) before the branch point: a checkpoint
         # of the rest could not be restored as a cluster.  No branches.
-        print("a node exited before the branch point; running without branches")
+        # The nodes took the branch point, so this is branch 0 (salt 0 is
+        # mixed in like any other): recorded as such, so that
+        # `--replay RUN --branch 0` replays it.
+        print("a node exited before the branch point; only branch 0")
+        t0 = time.monotonic()
         branch_file.write_text("salt 0\n")
-        return [cluster.wait(args.timeout)]
+        codes, restarts, failed = cluster.wait(args.timeout)
+        result = {"salt": 0, "exit": codes, "restarts": restarts, "failed": failed,
+                  "seconds": round(time.monotonic() - t0, 1)}
+        copy_tree(run_dir, out / "0")
+        (out / "0" / "cluster.json").write_text(json.dumps(
+            dict(manifest, exit=codes, restarts=restarts, failed=failed, branch_at_ms=args.branch_at_ms,
+                 branch_salt=0), indent=2))
+        return [result]
     # Every node waits: dump them, and the files they use.
     t0 = time.monotonic()
     pids = [p.pid for p in cluster.procs]

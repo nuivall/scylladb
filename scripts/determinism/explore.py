@@ -345,6 +345,8 @@ def main():
                         help="share of guided runs that re-run a corpus entry and branch it (CRIU) at a point of"
                              " its workload into several continuations")
     parser.add_argument("--branches-per-run", type=int, default=4)
+    parser.add_argument("--replay-all", action="store_true",
+                        help="replay every run and branch (not only failures), to measure reproducibility")
     args = parser.parse_args()
 
     work = pathlib.Path(args.work_dir).resolve()
@@ -442,8 +444,9 @@ def main():
                          restarts=manifest.get("restarts"), faults=faults, edges=len(edges),
                          new_edges=len(new_edges), rare_buckets=rare_buckets,
                          seconds=round(elapsed / len(outcomes), 1), run_dir=str(run_dir))
-            if verdict not in ("ok", "inconclusive", "fault-abort") and not verdict.startswith("known:"):
-                keep = True
+            finding = verdict not in ("ok", "inconclusive", "fault-abort") and not verdict.startswith("known:")
+            if finding or args.replay_all:
+                keep = keep or finding
                 replay_cmd = [sys.executable, str(HERE / "conductor.py"), "--replay", str(run_dir),
                               "--timeout", str(args.timeout)]
                 if salt is not None:
