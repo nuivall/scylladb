@@ -31,6 +31,7 @@ import json
 import pathlib
 import random
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -373,7 +374,7 @@ def main():
                 corpus.append(entry_cfg)
                 with open(corpus_file, "a") as f:
                     f.write(json.dumps(entry_cfg) + "\n")
-            entry = dict(ocfg, verdict=verdict, exit=manifest.get("exit"),
+            entry = dict(ocfg, cmd=shlex.join(cmd), verdict=verdict, exit=manifest.get("exit"),
                          server_exits=sum(1 for c in (manifest.get("exit") or [])[:-1] if isinstance(c, int) and c > 0),
                          edges=len(edges),
                          new_edges=len(new_edges), rare_buckets=rare_buckets,
