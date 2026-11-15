@@ -41,7 +41,7 @@ def list_test_files(mode, paths):
     return [f if f.startswith("test/") else f"test/{f}" for f in files]
 
 
-def run_round(args, name, tests, chaos_spec):
+def run_round(args, name, tests, chaos_spec, repeat=1):
     """Runs the tests through test.py; returns {test id: (outcome, message)}.
     With --resume, a round whose report exists is read, not run again."""
     tmp = pathlib.Path(args.work_dir) / f"round-{name}"
@@ -54,7 +54,7 @@ def run_round(args, name, tests, chaos_spec):
     if chaos_spec:
         env["SCYLLA_TEST_SIM_CHAOS"] = chaos_spec
     cmd = [sys.executable, "test.py", "--mode", args.mode, "-j", str(args.jobs), "--tmpdir", str(tmp),
-           "--timeout", str(args.timeout), *tests]
+           "--timeout", str(args.timeout), *(["--repeat", str(repeat)] if repeat > 1 else []), *tests]
     t0 = time.monotonic()
     with open(pathlib.Path(args.work_dir) / f"round-{name}.log", "w") as log:
         subprocess.run(cmd, cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -69,6 +69,8 @@ def parse_round(tmp):
     for xml in tmp.glob("report/*.xml"):
         for case in ET.parse(xml).getroot().iter("testcase"):
             test_id = f"{case.get('classname')}::{case.get('name')}"
+            # Repeats of a case (test.py --repeat) are <name>.<mode>.<n>:
+            # keep them apart.
             failure = case.find("failure")
             if failure is None:
                 failure = case.find("error")
@@ -97,7 +99,9 @@ def main():
     parser.add_argument("--rng-seed", type=int, default=1)
     parser.add_argument("--seeds", default="1,2,3", help="chaos seeds, one round each")
     parser.add_argument("--chaos", default="0.5", help="chaos level of the rounds")
-    parser.add_argument("--retries", type=int, default=3, help="reruns of each chaos-only failure with its seed")
+    parser.add_argument("--retries", type=int, default=4,
+                        help="copies run at once (under load, as in the rounds) of each chaos-only failure, with its"
+                             " seed and without chaos")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--timeout", type=int, default=1800)
     parser.add_argument("--resume", action="store_true", help="reuse the rounds an earlier run finished")
@@ -133,10 +137,13 @@ def main():
         name = test_id.split("::", 1)[1]
         name = re.sub(rf"\.{re.escape(args.mode)}\.\d+$", "", name)
         node = f"test/{test}.py::{name}"
-        again = [run_round(args, f"retry-{len(report)}-{k}", [node], f"{seed}:{args.chaos}").get(test_id, ("missing", ""))[0]
-                 for k in range(args.retries)]
-        plain = [run_round(args, f"plain-{len(report)}-{k}", [node], None).get(test_id, ("missing", ""))[0]
-                 for k in range(args.retries)]
+        # Reruns under load, as the rounds ran: several copies at once.
+        base = re.sub(r"\.\d+$", "", test_id)
+
+        def outcomes(results):
+            return [o for t, (o, _) in sorted(results.items()) if re.sub(r"\.\d+$", "", t) == base]
+        again = outcomes(run_round(args, f"retry-{len(report)}", [node], f"{seed}:{args.chaos}", repeat=args.retries))
+        plain = outcomes(run_round(args, f"plain-{len(report)}", [node], None, repeat=args.retries))
         report.append({"test": test_id, "failures": failures, "retry_with_seed": again, "retry_without_chaos": plain})
         (work / "report.json").write_text(json.dumps({"baseline_failed": sorted(
             t for t, (o, _) in baseline.items() if o == "failed"), "suspects": report}, indent=2))
