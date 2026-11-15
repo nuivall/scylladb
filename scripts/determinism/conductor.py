@@ -111,7 +111,11 @@ class Cluster:
             env["SEASTAR_SIM_ENDS_CLUSTER"] = "1"
         log = open(node_dir / "output.txt", "ab")
         self.logs.append(log)
-        self.procs[i] = subprocess.Popen(argv, cwd=node_dir, stdout=log, stderr=subprocess.STDOUT, env=env,
+        # No stdin: whatever the conductor's is (e.g. a socket to a
+        # terminal), it is not part of the run, and CRIU could not
+        # checkpoint a node holding it.
+        self.procs[i] = subprocess.Popen(argv, cwd=node_dir, stdin=subprocess.DEVNULL, stdout=log,
+                                         stderr=subprocess.STDOUT, env=env,
                                          start_new_session=True, preexec_fn=no_aslr)
 
     def wait(self, timeout):
@@ -293,6 +297,10 @@ def run_branches(args, run_dir, nodes, write_input, nemesis, manifest):
                         "seconds": round(time.monotonic() - t0, 1)})
         print(f"branch {salt}: exit {codes}, {results[-1]['seconds']}s", flush=True)
         copy_tree(run_dir, out / str(salt))
+        # The branch's own record, as a run's (for tools that classify runs).
+        (out / str(salt) / "cluster.json").write_text(json.dumps(
+            dict(manifest, exit=codes, restarts=restarts, failed=failed, branch_at_ms=args.branch_at_ms,
+                 branch_salt=salt), indent=2))
     return results
 
 

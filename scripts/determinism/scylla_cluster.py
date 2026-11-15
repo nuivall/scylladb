@@ -134,6 +134,8 @@ def main():
                              " so that the nemesis has time to strike")
     parser.add_argument("--lwt", action="store_true",
                         help="register workload through LWT: conditional writes, SERIAL reads")
+    parser.add_argument("--branch-at-ms", type=float, default=None, help="see conductor.py --branch-at-ms")
+    parser.add_argument("--branches", type=int, default=0, help="see conductor.py --branches")
     parser.add_argument("--client-mix", default="",
                         help="mixed workload: operation weights (see perf-cql-raw --mix)")
     parser.add_argument("--racks", type=int, default=1,
@@ -215,6 +217,8 @@ def main():
         cmd += ["--seed", str(args.seed)]
     for o in args.override:
         cmd += ["--override", o]
+    if args.branches:
+        cmd += ["--branch-at-ms", str(args.branch_at_ms), "--branches", str(args.branches)]
     if args.nemesis:
         nemesis = expand_fault_points(args.nemesis)
         if not args.no_client and "targets=" not in nemesis:

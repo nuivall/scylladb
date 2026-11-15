@@ -308,6 +308,10 @@ def main():
                         help="only random configurations; by default half of the runs mutate a configuration"
                              " whose run reached edges (or hit counts) no run had reached before (needs a build"
                              " configured with --sim-coverage)")
+    parser.add_argument("--branch-share", type=float, default=0.3,
+                        help="share of guided runs that re-run a corpus entry and branch it (CRIU) at a point of"
+                             " its workload into several continuations")
+    parser.add_argument("--branches-per-run", type=int, default=4)
     args = parser.parse_args()
 
     work = pathlib.Path(args.work_dir).resolve()
@@ -319,18 +323,31 @@ def main():
     corpus_file = work / "corpus.jsonl"
     corpus = [json.loads(line) for line in corpus_file.read_text().splitlines()] if corpus_file.exists() else []
     for n in range(args.runs):
+        branching = None
         if args.guided and corpus and rng.random() < 0.6:
             parent = pick_parent(corpus, virgin, rng)
-            # Mostly AFL-style decision flips; sometimes another setting.
-            cfg = mutate_decisions(parent, rng) if parent.get("decisions") and rng.random() < 0.7 \
-                else mutate(parent, rng, args)
+            r = rng.random()
+            if r < args.branch_share and parent.get("client_seconds"):
+                # The parent's run again, branched (CRIU) at a point of its
+                # workload into several continuations: they share its prefix.
+                cfg = {k: v for k, v in parent.items() if k not in ("decisions", "covers", "branch_at_ms", "branch_salt")}
+                cfg["parent"] = parent["seed"]
+                branching = 60_000 + rng.randrange(cfg["client_seconds"] * 1000)
+            elif parent.get("decisions") and r < 0.75:
+                # AFL-style decision flips.
+                cfg = mutate_decisions(parent, rng)
+            else:
+                cfg = mutate(parent, rng, args)
+            for k in ("branch_at_ms", "branch_salt"):
+                cfg.pop(k, None)
         else:
             cfg = random_config(rng, args)
         # Same-length names: paths change allocation sizes, so a replay
         # must run where the run did (see conductor.py).  Mutants of one
         # seed get the run number.
         run_dir = work / f"run-{cfg['seed']:010d}-{n:05d}"
-        shutil.rmtree(run_dir, ignore_errors=True)
+        for d in (run_dir, run_dir.with_name(run_dir.name + ".snap"), run_dir.with_name(run_dir.name + ".branches")):
+            shutil.rmtree(d, ignore_errors=True)
         cmd = [sys.executable, str(HERE / "scylla_cluster.py"), "--scylla", args.scylla, "--nodes", str(cfg["nodes"]),
                "--seed", str(cfg["seed"]), "--chaos", str(cfg["chaos"]), "--run-dir", str(run_dir),
                "--timeout", str(args.timeout)]
@@ -356,39 +373,57 @@ def main():
             cmd += ["--joiners", str(cfg["joiners"]), "--join-at", str(cfg["join_at"])]
         for o in cfg.get("overrides", []):
             cmd += ["--override", o]
+        if branching is not None:
+            cmd += ["--branch-at-ms", str(branching), "--branches", str(args.branches_per_run)]
         t0 = time.monotonic()
         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         elapsed = time.monotonic() - t0
-        verdict, manifest = classify(run_dir)
-        faults = count_nemesis_events(run_dir)
-        edges = run_coverage(run_dir)
-        if not edges and args.guided and n == 0:
-            print("no edge coverage: the build was not configured with --sim-coverage; runs are random")
-        new_edges, rare_buckets = virgin.merge(edges)
-        new = len(new_edges) + rare_buckets
-        if new:
-            # A sample of the edges it reached first, to tell later how rare
-            # they still are.
-            covers = new_edges[:: max(1, len(new_edges) // 64)][:64]
-            entry_cfg = dict(cfg, decisions=decision_counts(run_dir), covers=covers)
-            corpus.append(entry_cfg)
-            with open(corpus_file, "a") as f:
-                f.write(json.dumps(entry_cfg) + "\n")
-        entry = dict(cfg, verdict=verdict, exit=manifest.get("exit"),
-                     server_exits=sum(1 for c in (manifest.get("exit") or [])[:-1] if isinstance(c, int) and c > 0), restarts=manifest.get("restarts"),
-                     faults=faults, edges=len(edges), new_edges=len(new_edges), rare_buckets=rare_buckets, seconds=round(elapsed, 1), run_dir=str(run_dir))
-        if verdict not in ("ok", "inconclusive", "fault-abort"):
-            rp = subprocess.run([sys.executable, str(HERE / "conductor.py"), "--replay", str(run_dir),
-                                 "--timeout", str(args.timeout)], capture_output=True, text=True)
-            entry["replay"] = rp.stdout.strip().splitlines()[-1] if rp.stdout.strip() else rp.stderr.strip()[-200:]
-        else:
-            shutil.rmtree(run_dir, ignore_errors=True)
-        with open(results, "a") as f:
-            f.write(json.dumps(entry) + "\n")
-        print(f"[{n + 1}/{args.runs}] {verdict} seed={cfg['seed']} nodes={cfg['nodes']} chaos={cfg['chaos']}"
-              f" nemesis={'yes' if 'nemesis' in cfg else 'no'} {cfg['workload']}/{cfg.get('consistency', 'quorum')}"
-              f"{' decommission' if 'decommission_at' in cfg else ''}{' join' if 'joiners' in cfg else ''}"
-              f" faults={sum(faults.values())} edges={len(edges)} new={len(new_edges)}+{rare_buckets} restarts={manifest.get('restarts')} {elapsed:.0f}s {entry.get('replay', '')}", flush=True)
+        # The outcomes to judge: the run, or each of its branches.
+        branches_dir = run_dir.with_name(run_dir.name + ".branches")
+        outcomes = [(None, run_dir)]
+        if branching is not None and branches_dir.exists():
+            outcomes = [(int(d.name), d) for d in sorted(branches_dir.iterdir(), key=lambda d: int(d.name))]
+        keep = False
+        for salt, out_dir in outcomes:
+            ocfg = dict(cfg, branch_at_ms=branching, branch_salt=salt) if salt is not None else cfg
+            verdict, manifest = classify(out_dir)
+            faults = count_nemesis_events(out_dir)
+            edges = run_coverage(out_dir)
+            if not edges and args.guided and n == 0:
+                print("no edge coverage: the build was not configured with --sim-coverage; runs are random")
+            new_edges, rare_buckets = virgin.merge(edges)
+            if new_edges or rare_buckets:
+                # A sample of the edges it reached first, to tell later how
+                # rare they still are.
+                covers = new_edges[:: max(1, len(new_edges) // 64)][:64]
+                entry_cfg = dict(ocfg, decisions=decision_counts(out_dir), covers=covers)
+                corpus.append(entry_cfg)
+                with open(corpus_file, "a") as f:
+                    f.write(json.dumps(entry_cfg) + "\n")
+            entry = dict(ocfg, verdict=verdict, exit=manifest.get("exit"),
+                         server_exits=sum(1 for c in (manifest.get("exit") or [])[:-1] if isinstance(c, int) and c > 0),
+                         restarts=manifest.get("restarts"), faults=faults, edges=len(edges),
+                         new_edges=len(new_edges), rare_buckets=rare_buckets,
+                         seconds=round(elapsed / len(outcomes), 1), run_dir=str(run_dir))
+            if verdict not in ("ok", "inconclusive", "fault-abort"):
+                keep = True
+                replay_cmd = [sys.executable, str(HERE / "conductor.py"), "--replay", str(run_dir),
+                              "--timeout", str(args.timeout)]
+                if salt is not None:
+                    replay_cmd += ["--branch", str(salt)]
+                rp = subprocess.run(replay_cmd, capture_output=True, text=True)
+                entry["replay"] = rp.stdout.strip().splitlines()[-1] if rp.stdout.strip() else rp.stderr.strip()[-200:]
+            with open(results, "a") as f:
+                f.write(json.dumps(entry) + "\n")
+            label = f" branch {salt}@{branching}ms" if salt is not None else ""
+            print(f"[{n + 1}/{args.runs}]{label} {verdict} seed={cfg['seed']} nodes={cfg['nodes']} chaos={cfg['chaos']}"
+                  f" nemesis={'yes' if 'nemesis' in cfg else 'no'} {cfg['workload']}/{cfg.get('consistency', 'quorum')}"
+                  f"{' decommission' if 'decommission_at' in cfg else ''}{' join' if 'joiners' in cfg else ''}"
+                  f" faults={sum(faults.values())} edges={len(edges)} new={len(new_edges)}+{rare_buckets}"
+                  f" restarts={manifest.get('restarts')} {elapsed / len(outcomes):.0f}s {entry.get('replay', '')}", flush=True)
+        if not keep:
+            for d in (run_dir, run_dir.with_name(run_dir.name + ".snap"), branches_dir):
+                shutil.rmtree(d, ignore_errors=True)
     return 0
 
 
