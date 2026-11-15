@@ -388,6 +388,12 @@ def main():
                     replay_cmd += ["--branch", str(salt)]
                 rp = subprocess.run(replay_cmd, capture_output=True, text=True)
                 entry["replay"] = rp.stdout.strip().splitlines()[-1] if rp.stdout.strip() else rp.stderr.strip()[-200:]
+                replay_dir = run_dir.with_name(run_dir.name + (f".replay-branch{salt}" if salt is not None else ".replay"))
+                if entry["replay"] == "REPRODUCED":
+                    # Gigabytes per run: keep only replays that diverged.
+                    shutil.rmtree(replay_dir, ignore_errors=True)
+                else:
+                    keep = True
             with open(results, "a") as f:
                 f.write(json.dumps(entry) + "\n")
             label = f" branch {salt}@{branching}ms" if salt is not None else ""
