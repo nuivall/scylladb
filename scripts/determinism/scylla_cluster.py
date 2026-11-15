@@ -94,6 +94,7 @@ def main():
                         help="register workload through LWT: conditional writes, SERIAL reads")
     parser.add_argument("--branch-at-ms", type=float, default=None, help="see conductor.py --branch-at-ms")
     parser.add_argument("--branches", type=int, default=0, help="see conductor.py --branches")
+    parser.add_argument("--decision-log", action="store_true", help="see conductor.py --decision-log")
     parser.add_argument("--client-mix", default="",
                         help="mixed workload: operation weights (see perf-cql-raw --mix)")
     parser.add_argument("--racks", type=int, default=1,
@@ -167,6 +168,8 @@ def main():
         cmd += ["--override", o]
     if args.branches:
         cmd += ["--branch-at-ms", str(args.branch_at_ms), "--branches", str(args.branches)]
+    if args.decision_log:
+        cmd += ["--decision-log"]
     if not args.no_client:
         # The servers run until stopped: end the run with the client.
         cmd += ["--ends-cluster", str(servers)]

@@ -68,6 +68,11 @@ class Cluster:
                 f.truncate(CLUSTER_FILE_SIZE)
         # Virtual time from the first clock read (see seastar/src/core/sim.cc).
         self.env = dict(os.environ, SEASTAR_SIM_CLOCK="1", **(extra_env or {}))
+        if DECISION_LOG:
+            # Every decision of every node, for divergence hunts (inside the
+            # run directory: snapshotted and restored with it).
+            (run_dir / "dlog").mkdir(exist_ok=True)
+            self.env["SEASTAR_SIM_DECISION_LOG"] = str(run_dir / "dlog")
         self.ends_cluster = ends_cluster
         self.procs = [None] * len(nodes)
         self.logs = []
@@ -236,6 +241,10 @@ def copy_tree(src, dst, skip=()):
             shutil.copystat(pathlib.Path(root) / f, dst / rel / f)
 
 
+# --decision-log (recorded in the manifest, so replays log too).
+DECISION_LOG = False
+
+
 def kill_descendants():
     """SIGKILLs every process below this one (the nodes, restored ones too:
     the conductor is their subreaper)."""
@@ -347,8 +356,10 @@ def run_files(run_dir):
 
 
 def replay(args):
+    global DECISION_LOG
     run_dir = pathlib.Path(args.replay).resolve()
     manifest = json.loads((run_dir / "cluster.json").read_text())
+    DECISION_LOG = DECISION_LOG or manifest.get("decision_log", False)
     if "failed" in manifest and manifest["failed"] is not None and not all(
             (run_dir / f"node-{i}.0.repro").exists() for i in range(len(manifest["nodes"]))):
         sys.exit(f"{run_dir}: the run failed before every node started; nothing to replay")
@@ -456,6 +467,8 @@ def main():
                         help="run the cluster of an earlier run again, in the same directory, and check that it"
                              " reproduces; the replay's outputs go to RUN_DIR.replay")
     parser.add_argument("--timeout", type=float, default=600, help="seconds before the cluster is killed")
+    parser.add_argument("--decision-log", action="store_true",
+                        help="every node logs its decisions to <run dir>/dlog (replays too)")
     parser.add_argument("--branch-at-ms", type=float, default=None,
                         help="with --branches: checkpoint the whole cluster (CRIU) at this virtual time and run"
                              " the continuation once per branch salt")
@@ -468,6 +481,8 @@ def main():
                         help="when node I exits, the other nodes exit too (at a deterministic point); for"
                              " servers that run until stopped, with a client node that ends the run")
     args = parser.parse_args()
+    global DECISION_LOG
+    DECISION_LOG = args.decision_log
 
     if args.replay:
         return replay(args)
@@ -479,6 +494,7 @@ def main():
     run_dir.mkdir(parents=True, exist_ok=True)
     manifest = {"nodes": nodes, "seed": seed, "chaos": args.chaos,
                 "ends_cluster": args.ends_cluster, "overrides": args.override,
+                "decision_log": args.decision_log,
                 "inputs": run_files(run_dir),
                 "run_dir": str(run_dir)}
     (run_dir / "cluster.json").write_text(json.dumps(manifest, indent=2))
