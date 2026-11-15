@@ -140,6 +140,100 @@ def outcome(junit):
     return "no result", ""
 
 
+class Session:
+    """A test's pytest session in <work>/run, checkpointed and restored.
+    Everything it writes is under run/ (at fixed paths: restores need
+    them), except the salt file, which the restored nodes read."""
+
+    def __init__(self, work, test, mode, chaos, timeout, coverage=False):
+        self.work = work
+        self.run = work / "run"
+        self.timeout = timeout
+        self.test = test
+        shutil.rmtree(work, ignore_errors=True)
+        (self.run / "sys-tmp").mkdir(parents=True)
+        marker = work / "test-started"
+        # Chaos-mode nodes read the branch's salt from here (see
+        # poll_chaos_branch() in seastar/src/core/sim.cc): restored branches
+        # take different chaos decisions from the checkpoint on.
+        self.salt_file = work / "branch-salt"
+        self.salt_file.write_text("salt 0\n")
+        env = dict(os.environ, SCYLLA_TEST_NO_SERVICES="1", SCYLLA_TEST_BRANCH_MARKER=str(marker),
+                   SEASTAR_SIM_BRANCH_FILE=str(self.salt_file), TMPDIR=str(self.run / "sys-tmp"))
+        env.pop("SCYLLA_TEST_SIM_CHAOS", None)
+        if chaos:
+            env["SCYLLA_TEST_SIM_CHAOS"] = chaos
+        if coverage:
+            # Edge coverage of every node (--sim-coverage builds), one file
+            # per process, written at exit.
+            (self.run / "cov").mkdir()
+            env["SEASTAR_SIM_COVERAGE_OUT"] = str(self.run / "cov" / "%p.cov")
+        # test.py's venv (see _ensure_running_under_uv() in test.py).
+        venv = sorted(REPO.glob("build/test-dependencies/*/bin/python"))
+        cmd = [str(venv[0]) if venv else sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-n0",
+               f"--mode={mode}", f"--tmpdir={self.run / 'tmp'}", f"--junit-xml={self.run / 'junit.xml'}", "-rf",
+               "--save-log-on-success", test]
+        with open(self.run / "pytest.log", "w") as log:
+            self.proc = subprocess.Popen(cmd, cwd=REPO, env=env, stdin=subprocess.DEVNULL, stdout=log,
+                                         stderr=subprocess.STDOUT, start_new_session=True)
+        self.pid = self.proc.pid
+        t0 = time.monotonic()
+        while not marker.exists():
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"pytest ended before the test started (exit {self.proc.returncode})")
+            if time.monotonic() - t0 > timeout:
+                kill_tree(self.pid)
+                raise RuntimeError("the test did not start in time")
+            time.sleep(0.05)
+
+    def checkpoint(self, snap):
+        """Dumps the running session into snap/ (which ends it: the files
+        are copied as the images saw them).  False if it had ended."""
+        if not alive(self.pid):
+            return False
+        (snap / "images").mkdir(parents=True)
+        shm_before = set(os.listdir("/dev/shm"))
+        dump = subprocess.run(CRIU + ["dump", "-t", str(self.pid), "-D", str(snap / "images"), "-o", "dump.log",
+                                      "-v4"])
+        # The original process is our child (reap it); a restored one is not.
+        if self.proc.poll() is None:
+            self.proc.wait()
+        wait_exit(self.pid, 30)
+        if dump.returncode:
+            kill_by_path(self.run)
+            return False
+        copy_tree(self.run, snap / "files")
+        # --link-remap keeps unlinked files (e.g. POSIX semaphores) as links
+        # in their directory, which a restore consumes: keep them.
+        (snap / "shm").mkdir()
+        shm = sorted(set(os.listdir("/dev/shm")) - shm_before)
+        for f in shm:
+            subprocess.run(["sudo", "cp", "-a", f"/dev/shm/{f}", str(snap / "shm")], check=True)
+        (snap / "shm.json").write_text(json.dumps(shm))
+        return True
+
+    def restore(self, snap, salt, log):
+        """Restores the session from snap/, with this salt for its nodes."""
+        shutil.rmtree(self.run)
+        copy_tree(snap / "files", self.run)
+        for f in json.loads((snap / "shm.json").read_text()):
+            subprocess.run(["sudo", "cp", "-a", str(snap / "shm" / f), "/dev/shm/"], check=True)
+        drop_sockets(self.run)
+        self.salt_file.write_text(f"salt {salt}\n")
+        r = subprocess.run(CRIU + ["restore", "-d", "-D", str(snap / "images"), "-o", log, "-v4"])
+        if r.returncode:
+            kill_by_path(self.run)
+            return False
+        return True
+
+    def finish(self):
+        """Waits for the session to end; its outcome and message."""
+        how = wait_exit(self.pid, self.timeout)
+        # Whatever the session left behind (nodes of a failed test, ...).
+        kill_by_path(self.run)
+        return outcome(self.run / "junit.xml") if how == "exited" else ("timeout", "")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("test", help="pytest node id")
@@ -152,84 +246,29 @@ def main():
     args = parser.parse_args()
 
     work = pathlib.Path(args.work_dir).resolve()
-    shutil.rmtree(work, ignore_errors=True)
-    run = work / "run"          # everything the session writes, at fixed paths
-    (run / "sys-tmp").mkdir(parents=True)
-    marker = work / "test-started"
-    # Chaos-mode nodes read the branch's salt from here (see
-    # poll_chaos_branch() in seastar/src/core/sim.cc): restored branches
-    # take different chaos decisions from the checkpoint on.
-    salt_file = work / "branch-salt"
-    salt_file.write_text("salt 0\n")
-    env = dict(os.environ, SCYLLA_TEST_NO_SERVICES="1", SCYLLA_TEST_BRANCH_MARKER=str(marker),
-               SEASTAR_SIM_BRANCH_FILE=str(salt_file),
-               TMPDIR=str(run / "sys-tmp"))
-    env.pop("SCYLLA_TEST_SIM_CHAOS", None)
-    if args.chaos:
-        env["SCYLLA_TEST_SIM_CHAOS"] = args.chaos
-    # test.py's venv (see _ensure_running_under_uv() in test.py).
-    venv = sorted(REPO.glob("build/test-dependencies/*/bin/python"))
-    cmd = [str(venv[0]) if venv else sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-n0", f"--mode={args.mode}",
-           f"--tmpdir={run / 'tmp'}", f"--junit-xml={run / 'junit.xml'}", "-rf", "--save-log-on-success", args.test]
-    with open(run / "pytest.log", "w") as log:
-        proc = subprocess.Popen(cmd, cwd=REPO, env=env, stdin=subprocess.DEVNULL, stdout=log,
-                                stderr=subprocess.STDOUT, start_new_session=True)
-    t0 = time.monotonic()
-    while not marker.exists():
-        if proc.poll() is not None:
-            sys.exit(f"pytest ended before the test started (exit {proc.returncode}); see {run / 'pytest.log'}")
-        if time.monotonic() - t0 > args.timeout:
-            kill_tree(proc.pid)
-            sys.exit("the test did not start in time")
-        time.sleep(0.05)
+    try:
+        session = Session(work, args.test, args.mode, args.chaos, args.timeout)
+    except RuntimeError as e:
+        sys.exit(f"{e}; see {work / 'run' / 'pytest.log'}")
     time.sleep(args.after)
-    if proc.poll() is not None:
-        sys.exit(f"the test ended before the checkpoint (exit {proc.returncode}); try a smaller --after")
-
     snap = work / "snap"
-    (snap / "images").mkdir(parents=True)
     t = time.monotonic()
-    # The dump ends the session (with its connections locked), so the files
-    # are copied as the images saw them; every branch, the first included,
-    # is a restore of the checkpoint.
-    shm_before = set(os.listdir("/dev/shm"))
-    dump = subprocess.run(CRIU + ["dump", "-t", str(proc.pid), "-D", str(snap / "images"), "-o", "dump.log", "-v4"])
-    proc.wait()
-    if dump.returncode:
-        kill_by_path(run)
-        sys.exit(f"criu dump failed; see {snap / 'images' / 'dump.log'}")
-    copy_tree(run, snap / "files")
-    # --link-remap keeps unlinked files (e.g. POSIX semaphores) as links in
-    # their directory, which a restore consumes: keep them for every branch.
-    shm = sorted(set(os.listdir("/dev/shm")) - shm_before)
-    (snap / "shm").mkdir()
-    for f in shm:
-        subprocess.run(["sudo", "cp", "-a", f"/dev/shm/{f}", str(snap / "shm")], check=True)
+    if not session.checkpoint(snap):
+        sys.exit("the test ended before the checkpoint, or criu dump failed; try a smaller --after")
     print(f"checkpoint {args.after}s into {args.test}: {time.monotonic() - t:.1f}s", flush=True)
 
     results = []
     for b in range(args.branches + 1):
         t = time.monotonic()
-        shutil.rmtree(run)
-        copy_tree(snap / "files", run)
-        for f in shm:
-            subprocess.run(["sudo", "cp", "-a", str(snap / "shm" / f), "/dev/shm/"], check=True)
-        drop_sockets(run)
-        salt_file.write_text(f"salt {b}\n")
-        r = subprocess.run(CRIU + ["restore", "-d", "-D", str(snap / "images"), "-o", f"restore-{b}.log", "-v4"])
-        if r.returncode:
+        if not session.restore(snap, b, f"restore-{b}.log"):
             results.append({"branch": b, "outcome": "restore failed"})
             print(f"branch {b}: criu restore failed; see {snap / 'images' / f'restore-{b}.log'}", flush=True)
-            kill_by_path(run)
             continue
-        how = wait_exit(proc.pid, args.timeout)
-        # Whatever the session left behind (nodes of a failed test, ...).
-        kill_by_path(run)
-        result, message = outcome(run / "junit.xml") if how == "exited" else ("timeout", "")
+        result, message = session.finish()
         results.append({"branch": b, "outcome": result, "message": message,
                         "seconds": round(time.monotonic() - t, 1)})
         print(f"branch {b}: {result} in {results[-1]['seconds']}s {message[:200]}", flush=True)
-        copy_tree(run, work / f"branch-{b}")
+        copy_tree(session.run, work / f"branch-{b}")
     (work / "results.json").write_text(json.dumps({"test": args.test, "after": args.after, "chaos": args.chaos,
                                                    "branches": results}, indent=2))
     return 0
