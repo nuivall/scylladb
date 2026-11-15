@@ -87,6 +87,8 @@ def random_config(rng, args):
             cfg["joiners"] = 1
             cfg["join_at"] = rng.choice([5, 15, 30])
     cfg["tablets"] = rng.random() < 0.5
+    # One rack (all replicas share it), or one rack per node of the first three.
+    cfg["racks"] = rng.choice([1, 1, 3])
     if cfg.get("consistency") == "lwt" and ("decommission_at" in cfg or "joiners" in cfg):
         # LWT on vnodes is not linearizable across topology changes, and
         # will not be: Paxos state is not streamed (scylladb/scylladb#5251,
@@ -341,6 +343,8 @@ def main():
             cmd += [f"--{cfg['consistency']}"]
         if cfg.get("tablets"):
             cmd += ["--tablets"]
+        if cfg.get("racks", 1) > 1:
+            cmd += ["--racks", str(cfg["racks"])]
         if "decommission_at" in cfg:
             cmd += ["--decommission-at", str(cfg["decommission_at"])]
         if "joiners" in cfg:
