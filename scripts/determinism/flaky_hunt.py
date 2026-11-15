@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+#
+# Copyright (C) 2026-present ScyllaDB
+#
+# SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
+#
+"""Hunt for Python tests that are not robust to timing: run them through
+test.py once as they are (the baseline), then in rounds where every node
+runs in seastar's chaos mode (--sim-mode chaos: task order, extra
+preemptions, cross-shard and I/O delivery and timer delays decided from a
+seed, on real time and the real network; see test/pylib/scylla_server.py
+sim_chaos_options()).  A test that passes the baseline and fails under
+chaos likely leans on timing (a missing wait, an assumed order, a too-short
+timeout); each such failure is retried with its seed to see how often it
+fails, and everything goes into <work dir>/report.json and report.md.
+
+Example:
+
+    scripts/determinism/flaky_hunt.py --mode release --work-dir /tmp/flaky \\
+        --sample 20 --seeds 1,2,3,4 --chaos 0.5 test/cluster
+"""
+
+import argparse
+import json
+import os
+import pathlib
+import random
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+
+
+def list_test_files(mode, paths):
+    out = subprocess.run([sys.executable, "test.py", "--mode", mode, "--list", *paths], cwd=REPO,
+                         capture_output=True, text=True).stdout
+    files = sorted({line.split("::")[0] for line in out.splitlines() if "::" in line})
+    return [f if f.startswith("test/") else f"test/{f}" for f in files]
+
+
+def run_round(args, name, tests, chaos_spec):
+    """Runs the tests through test.py; returns {test id: (outcome, message)}."""
+    tmp = pathlib.Path(args.work_dir) / f"round-{name}"
+    env = dict(os.environ)
+    env.pop("SCYLLA_TEST_SIM_CHAOS", None)
+    if chaos_spec:
+        env["SCYLLA_TEST_SIM_CHAOS"] = chaos_spec
+    cmd = [sys.executable, "test.py", "--mode", args.mode, "-j", str(args.jobs), "--tmpdir", str(tmp),
+           "--timeout", str(args.timeout), *tests]
+    t0 = time.monotonic()
+    with open(pathlib.Path(args.work_dir) / f"round-{name}.log", "w") as log:
+        subprocess.run(cmd, cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT)
+    results = {}
+    for xml in tmp.glob("report/*.xml"):
+        for case in ET.parse(xml).getroot().iter("testcase"):
+            test_id = f"{case.get('classname')}::{case.get('name')}"
+            failure = case.find("failure")
+            if failure is None:
+                failure = case.find("error")
+            if case.find("skipped") is not None:
+                results[test_id] = ("skipped", "")
+            elif failure is not None:
+                msg = (failure.get("message") or failure.text or "").strip()
+                results[test_id] = ("failed", msg[:2000])
+            else:
+                results[test_id] = ("passed", "")
+    print(f"round {name}: {len(results)} cases, "
+          f"{sum(1 for o, _ in results.values() if o == 'failed')} failed, {time.monotonic() - t0:.0f}s", flush=True)
+    return results
+
+
+def test_file_of(test_id):
+    # classname is the dotted module path, e.g. cluster.test_x
+    module = test_id.split("::")[0]
+    return "test/" + module.replace(".", "/") + ".py"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("paths", nargs="+", help="test files or directories (as test.py takes them)")
+    parser.add_argument("--mode", default="release")
+    parser.add_argument("--work-dir", required=True)
+    parser.add_argument("--sample", type=int, default=0, help="a random sample of this many test files (0: all)")
+    parser.add_argument("--rng-seed", type=int, default=1)
+    parser.add_argument("--seeds", default="1,2,3", help="chaos seeds, one round each")
+    parser.add_argument("--chaos", default="0.5", help="chaos level of the rounds")
+    parser.add_argument("--retries", type=int, default=3, help="reruns of each chaos-only failure with its seed")
+    parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--timeout", type=int, default=1800)
+    args = parser.parse_args()
+
+    work = pathlib.Path(args.work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    files = list_test_files(args.mode, args.paths)
+    if args.sample and args.sample < len(files):
+        files = sorted(random.Random(args.rng_seed).sample(files, args.sample))
+    (work / "tests.txt").write_text("".join(f + "\n" for f in files))
+    print(f"{len(files)} test files", flush=True)
+
+    baseline = run_round(args, "baseline", files, None)
+    chaos_rounds = {}
+    for seed in args.seeds.split(","):
+        chaos_rounds[seed] = run_round(args, f"seed{seed}", files, f"{seed}:{args.chaos}")
+
+    # Chaos-only failures: passed the baseline, failed under some seed.
+    suspects = {}
+    for seed, results in chaos_rounds.items():
+        for test_id, (outcome, msg) in results.items():
+            if outcome == "failed" and baseline.get(test_id, ("missing", ""))[0] == "passed":
+                suspects.setdefault(test_id, []).append({"seed": seed, "message": msg})
+
+    # How often does each fail again with its (first) failing seed, and
+    # without chaos?
+    report = []
+    for test_id, failures in sorted(suspects.items()):
+        seed = failures[0]["seed"]
+        test = test_id.split("::")[0].replace(".", "/")
+        node = f"test/{test}.py::{test_id.split('::', 1)[1]}"
+        again = [run_round(args, f"retry-{len(report)}-{k}", [node], f"{seed}:{args.chaos}").get(test_id, ("missing", ""))[0]
+                 for k in range(args.retries)]
+        plain = [run_round(args, f"plain-{len(report)}-{k}", [node], None).get(test_id, ("missing", ""))[0]
+                 for k in range(args.retries)]
+        report.append({"test": test_id, "failures": failures, "retry_with_seed": again, "retry_without_chaos": plain})
+        (work / "report.json").write_text(json.dumps({"baseline_failed": sorted(
+            t for t, (o, _) in baseline.items() if o == "failed"), "suspects": report}, indent=2))
+
+    lines = [f"# Chaos flakiness hunt ({args.mode}, chaos {args.chaos}, seeds {args.seeds})", "",
+             f"{len(files)} test files, {len(baseline)} test cases; "
+             f"{sum(1 for o, _ in baseline.values() if o == 'failed')} failed without chaos (not counted).", ""]
+    for r in report:
+        lines += [f"## {r['test']}", "",
+                  f"- failed under chaos seeds: {', '.join(f['seed'] for f in r['failures'])}",
+                  f"- rerun with seed {r['failures'][0]['seed']}: {r['retry_with_seed']}",
+                  f"- rerun without chaos: {r['retry_without_chaos']}",
+                  "", "```", r["failures"][0]["message"][:1500], "```", ""]
+    (work / "report.md").write_text("\n".join(lines))
+    (work / "report.json").write_text(json.dumps({"baseline_failed": sorted(
+        t for t, (o, _) in baseline.items() if o == "failed"), "suspects": report}, indent=2))
+    print(f"{len(report)} chaos-only failures; report in {work / 'report.md'}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

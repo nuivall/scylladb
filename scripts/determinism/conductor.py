@@ -61,16 +61,19 @@ CRASH_EXIT = 77
 class Cluster:
     """The node processes of a run; restarts crashed nodes."""
 
-    def __init__(self, run_dir, nodes, write_input, nemesis, ends_cluster=None):
+    def __init__(self, run_dir, nodes, write_input, nemesis, ends_cluster=None, extra_env=None, restored=None):
+        """restored: (pids, incarnations) of nodes restored from a checkpoint
+        (see run_branches()), instead of launching them."""
         self.run_dir = run_dir
         self.nodes = nodes
         self.write_input = write_input  # (node, incarnation, path)
         self.shared = run_dir / "cluster.state"
-        self.shared.unlink(missing_ok=True)
-        with open(self.shared, "wb") as f:
-            f.truncate(CLUSTER_FILE_SIZE)
+        if restored is None:
+            self.shared.unlink(missing_ok=True)
+            with open(self.shared, "wb") as f:
+                f.truncate(CLUSTER_FILE_SIZE)
         # Virtual time from the first clock read (see seastar/src/core/sim.cc).
-        self.env = dict(os.environ, SEASTAR_SIM_CLOCK="1")
+        self.env = dict(os.environ, SEASTAR_SIM_CLOCK="1", **(extra_env or {}))
         if nemesis:
             nemesis_file = run_dir / "nemesis.conf"
             nemesis_file.write_text("".join(f"{k}={v}\n" for k, v in sorted(nemesis.items())))
@@ -79,6 +82,10 @@ class Cluster:
         self.procs = [None] * len(nodes)
         self.incarnation = [0] * len(nodes)
         self.logs = []
+        if restored is not None:
+            pids, self.incarnation = restored[0], list(restored[1])
+            self.procs = [Reaped(pid) for pid in pids]
+            return
         try:
             for i in range(len(nodes)):
                 self.launch(i)
@@ -188,6 +195,107 @@ def no_aslr():
         raise OSError(ctypes.get_errno(), "personality(ADDR_NO_RANDOMIZE) failed")
 
 
+class Reaped:
+    """A node restored by CRIU: not our child, but reparented to us (a
+    child subreaper), with the part of Popen's interface Cluster uses."""
+
+    def __init__(self, pid):
+        self.pid = pid
+        self.returncode = None
+
+    def poll(self):
+        if self.returncode is None:
+            pid, status = os.waitpid(self.pid, os.WNOHANG)
+            if pid:
+                self.returncode = os.waitstatus_to_exitcode(status)
+        return self.returncode
+
+    def wait(self):
+        while self.poll() is None:
+            time.sleep(0.02)
+        return self.returncode
+
+
+CRIU = ["criu", "--unprivileged", "--network-lock", "skip", "--file-locks"]
+PR_SET_CHILD_SUBREAPER = 36
+
+
+def copy_tree(src, dst, skip=()):
+    """Plain copies (not reflinks, see replay()), keeping sparse files sparse
+    enough: the cluster state file is large and mostly zeros."""
+    for root, dirs, files in os.walk(src):
+        rel = pathlib.Path(root).relative_to(src)
+        dirs[:] = [d for d in dirs if str(rel / d) not in skip]
+        (dst / rel).mkdir(parents=True, exist_ok=True)
+        for f in files:
+            if str(rel / f) in skip:
+                continue
+            with open(pathlib.Path(root) / f, "rb") as i, open(dst / rel / f, "wb") as o:
+                while chunk := i.read(1 << 20):
+                    if chunk.count(0) == len(chunk):
+                        o.seek(len(chunk), os.SEEK_CUR)
+                    else:
+                        o.write(chunk)
+                o.truncate()
+            shutil.copystat(pathlib.Path(root) / f, dst / rel / f)
+
+
+def run_branches(args, run_dir, nodes, write_input, nemesis, manifest):
+    """Runs the cluster up to the branch point (--branch-at-ms), checkpoints
+    every node there with CRIU, and runs the continuation once per salt
+    (0 .. --branches): the first goes on in the original processes, the
+    others restart from the checkpoint.  Each is the run seastar's
+    SEASTAR_SIM_BRANCH_* settings define (see maybe_branch() in
+    seastar/src/core/sim.cc), so `--replay RUN --branch B` replays branch B
+    from scratch, and the checkpoint only saves the prefix's time."""
+    branch_file = run_dir / "branch"
+    frozen = run_dir / "branch.frozen"
+    snap = run_dir.with_name(run_dir.name + ".snap")
+    out = run_dir.with_name(run_dir.name + ".branches")
+    for d in (snap, out):
+        shutil.rmtree(d, ignore_errors=True)
+    env = {"SEASTAR_SIM_BRANCH_AT_MS": str(args.branch_at_ms), "SEASTAR_SIM_BRANCH_FILE": str(branch_file)}
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+    cluster = Cluster(run_dir, nodes, write_input, nemesis, args.ends_cluster, extra_env=env)
+    deadline = time.monotonic() + args.timeout
+    while not frozen.exists():
+        if all(p.poll() is not None for p in cluster.procs) or time.monotonic() > deadline:
+            print("the run ended before the branch point")
+            return [cluster.wait(args.timeout)]
+        time.sleep(0.02)
+    # Every node waits: dump them, and the files they use.
+    t0 = time.monotonic()
+    pids = [p.pid for p in cluster.procs]
+    incarnations = list(cluster.incarnation)
+    for i, pid in enumerate(pids):
+        d = snap / f"node-{i}"
+        d.mkdir(parents=True)
+        subprocess.run(CRIU + ["dump", "-t", str(pid), "-D", str(d), "--leave-running", "-o", "dump.log"], check=True)
+    copy_tree(run_dir, snap / "files", skip={"branch.frozen"})
+    print(f"checkpoint at {args.branch_at_ms}ms: {time.monotonic() - t0:.1f}s", flush=True)
+    results = []
+    for salt in range(args.branches + 1):
+        t0 = time.monotonic()
+        if salt:
+            # Back to the checkpoint: its files, then its processes.
+            shutil.rmtree(run_dir)
+            copy_tree(snap / "files", run_dir)
+            branch_file.write_text(f"salt {salt}\n")
+            for i in range(len(nodes)):
+                subprocess.run(CRIU + ["restore", "-d", "-D", str(snap / f"node-{i}"), "-o", "restore.log"], check=True)
+            cluster = Cluster(run_dir, nodes, write_input, nemesis, args.ends_cluster, extra_env=env,
+                              restored=(pids, incarnations))
+        else:
+            branch_file.write_text(f"salt {salt}\n")
+        codes, restarts, failed = cluster.wait(args.timeout)
+        results.append({"salt": salt, "exit": codes, "restarts": restarts, "failed": failed,
+                        "seconds": round(time.monotonic() - t0, 1)})
+        print(f"branch {salt}: exit {codes}, {results[-1]['seconds']}s", flush=True)
+        copy_tree(run_dir, out / str(salt))
+    return results
+
+
 def run_files(run_dir):
     """Files in the run directory, relative to it."""
     return sorted(str(p.relative_to(run_dir)) for p in run_dir.rglob("*") if p.is_file())
@@ -206,6 +314,14 @@ def replay(args):
         sys.exit(f"{run_dir}: the run was recorded in {manifest.get('run_dir')}; replay it there")
     orig = run_dir.with_name(run_dir.name + ".orig")
     out = run_dir.with_name(run_dir.name + ".replay")
+    branch_env = None
+    expected = manifest
+    if args.branch is not None:
+        # A branch replays from scratch: its salt is there from the start.
+        expected = manifest["branches"][args.branch]
+        branch_env = {"SEASTAR_SIM_BRANCH_AT_MS": str(manifest["branch_at_ms"]),
+                      "SEASTAR_SIM_BRANCH_FILE": str(run_dir / "branch")}
+        out = run_dir.with_name(run_dir.name + f".replay-branch{args.branch}")
     if orig.exists():
         sys.exit(f"{orig} exists: an interrupted replay? Move it back to {run_dir} first")
     shutil.rmtree(out, ignore_errors=True)
@@ -220,18 +336,23 @@ def replay(args):
             (run_dir / f).parent.mkdir(parents=True, exist_ok=True)
             (run_dir / f).write_bytes((orig / f).read_bytes())
 
+        if args.branch is not None:
+            (run_dir / "branch").write_text(f"salt {args.branch}\n")
+        source = orig.with_name(orig.name.removesuffix(".orig") + ".branches") / str(args.branch) \
+            if args.branch is not None else orig
+
         def write_input(i, k, path):
-            recorded = orig / f"node-{i}.{k}.repro"
+            recorded = source / f"node-{i}.{k}.repro"
             if not recorded.exists():
                 # An incarnation killed before it wrote its repro file (the
                 # run ended meanwhile): it started from this input.
-                recorded = orig / f"node-{i}.{k}.in"
+                recorded = source / f"node-{i}.{k}.in"
             if not recorded.exists():
                 raise RuntimeError(f"the original run has no {recorded.name}: node {i} restarted more often")
             path.write_bytes(recorded.read_bytes())
 
         cluster = Cluster(run_dir, manifest["nodes"], write_input, manifest.get("nemesis", {}),
-                          manifest.get("ends_cluster"))
+                          manifest.get("ends_cluster"), extra_env=branch_env)
         codes, restarts, failed = cluster.wait(args.timeout)
     finally:
         if run_dir.exists():
@@ -239,22 +360,23 @@ def replay(args):
         orig.rename(run_dir)
     for i, c in enumerate(codes):
         print(f"node {i}: exit {c}, output {out / f'node-{i}' / 'output.txt'}")
-    orig_failed = manifest.get("failed")
+    recorded_dir = run_dir.with_name(run_dir.name + ".branches") / str(args.branch) if args.branch is not None else run_dir
+    orig_failed = expected.get("failed")
     if orig_failed is None:
         # Every node checked its decision hashes against the recorded ones (a
         # node that does not reproduce aborts), and ended as recorded: a node
         # may exit with an error, or abort on purpose, and the run go on.
-        ok = codes == manifest["exit"] and restarts == manifest.get("restarts", 0)
-        if codes != manifest["exit"]:
+        ok = codes == expected["exit"] and restarts == expected.get("restarts", 0)
+        if codes != expected["exit"]:
             print(f"exit codes {codes}, the original run had {manifest['exit']}")
-        if restarts != manifest.get("restarts", 0):
-            print(f"{restarts} restarts, the original run had {manifest.get('restarts', 0)}")
+        if restarts != expected.get("restarts", 0):
+            print(f"{restarts} restarts, the original run had {expected.get('restarts', 0)}")
     else:
         # The run failed: the same node must fail the same way, with the same
         # output (the others were killed at a real time, so they are not
         # compared).
-        ok = (failed == orig_failed and codes[failed] == manifest["exit"][failed]
-              and comparable_output(run_dir / f"node-{failed}" / "output.txt")
+        ok = (failed == orig_failed and codes[failed] == expected["exit"][failed]
+              and comparable_output(recorded_dir / f"node-{failed}" / "output.txt")
               == comparable_output(out / f"node-{failed}" / "output.txt"))
         print(f"the original run failed on node {orig_failed} (exit {manifest['exit'][orig_failed]});"
               f" the replay {'failed the same way' if ok else 'did not'}")
@@ -297,6 +419,11 @@ def main():
                         help="faults to inject, as key=value,... (interval_ms, partition, partition_min_ms,"
                              " partition_max_ms, reset, crash, down_min_ms, down_max_ms, targets, start_ms); see"
                              " seastar/src/core/sim.cc")
+    parser.add_argument("--branch-at-ms", type=float, default=None,
+                        help="with --branches: checkpoint the whole cluster (CRIU) at this virtual time and run"
+                             " the continuation once per branch salt")
+    parser.add_argument("--branches", type=int, default=0, help="branches besides the original (salt 0)")
+    parser.add_argument("--branch", type=int, default=None, help="with --replay: replay this branch from scratch")
     parser.add_argument("--override", action="append", default=[], metavar="NODE:SHARD:STREAM:INDEX:VALUE",
                         help="override one decision of a node's first incarnation (VALUE in hex), as a fuzzer"
                              " flips a bit of its input: the run follows the seed up to that decision")
@@ -331,8 +458,19 @@ def main():
                         + "".join(overrides.get(i, []) if k == 0 else []))
 
     print(f"cluster seed {seed}, chaos {args.chaos}, {len(nodes)} nodes, run dir {run_dir}")
-    cluster = Cluster(run_dir, nodes, write_input, nemesis, args.ends_cluster)
-    codes, restarts, failed = cluster.wait(args.timeout)
+    if args.branches:
+        branches = run_branches(args, run_dir, nodes, write_input, nemesis, manifest)
+        if len(branches) > 1 or isinstance(branches[0], dict):
+            manifest.update({"branch_at_ms": args.branch_at_ms, "branches": branches})
+            codes, restarts, failed = branches[0]["exit"], branches[0]["restarts"], branches[0]["failed"]
+            # The run directory holds the original's continuation (salt 0).
+            shutil.rmtree(run_dir)
+            copy_tree(run_dir.with_name(run_dir.name + ".branches") / "0", run_dir)
+        else:
+            codes, restarts, failed = branches[0]
+    else:
+        cluster = Cluster(run_dir, nodes, write_input, nemesis, args.ends_cluster)
+        codes, restarts, failed = cluster.wait(args.timeout)
     ok = all(c == 0 for c in codes)
     if restarts:
         print(f"{restarts} node restarts after crashes")
