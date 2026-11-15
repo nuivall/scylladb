@@ -262,8 +262,7 @@ def kill_descendants():
 def run_branches(args, run_dir, nodes, write_input, manifest):
     """Runs the cluster up to the branch point (--branch-at-ms), checkpoints
     every node there with CRIU, and runs the continuation once per salt
-    (0 .. --branches): the first goes on in the original processes, the
-    others restart from the checkpoint.  Each is the run seastar's
+    (0 .. --branches), each restored from the checkpoint.  Each is the run seastar's
     SEASTAR_SIM_BRANCH_* settings define (see maybe_branch() in
     seastar/src/core/sim.cc), so `--replay RUN --branch B` replays branch B
     from scratch, and the checkpoint only saves the prefix's time."""
@@ -305,30 +304,33 @@ def run_branches(args, run_dir, nodes, write_input, manifest):
         (out / "0" / "cluster.json").write_text(json.dumps(
             dict(manifest, exit=codes, failed=failed, branch_at_ms=args.branch_at_ms, branch_salt=0), indent=2))
         return [result]
-    # Every node waits: dump them, and the files they use.
+    # Every node waits: dump them, which ends them, and the files they use.
+    # Every branch, the first included, is a restore of these images: a
+    # process that CRIU attached to and let run on may not continue exactly
+    # as one restored (a branch 0 that went on in the dumped processes once
+    # did not replay).
     t0 = time.monotonic()
     pids = [p.pid for p in cluster.procs]
     for i, pid in enumerate(pids):
         d = snap / f"node-{i}"
         d.mkdir(parents=True)
-        subprocess.run(CRIU + ["dump", "-t", str(pid), "-D", str(d), "--leave-running", "-o", "dump.log"], check=True)
+        subprocess.run(CRIU + ["dump", "-t", str(pid), "-D", str(d), "-o", "dump.log"], check=True)
+    for p in cluster.procs:
+        p.wait()
     copy_tree(run_dir, snap / "files", skip={"branch.frozen"})
     print(f"checkpoint at {args.branch_at_ms}ms: {time.monotonic() - t0:.1f}s", flush=True)
     results = []
     for salt in range(args.branches + 1):
         t0 = time.monotonic()
-        if salt:
-            # Back to the checkpoint: its files, then its processes.
-            shutil.rmtree(run_dir)
-            copy_tree(snap / "files", run_dir)
-            branch_file.write_text(f"salt {salt}\n")
-            restores = [subprocess.Popen(CRIU + ["restore", "-d", "-D", str(snap / f"node-{i}"), "-o", "restore.log"])
-                        for i in range(len(nodes))]
-            if any(r.wait() for r in restores):
-                raise RuntimeError(f"criu restore failed (see {snap}/node-*/restore.log)")
-            cluster = Cluster(run_dir, nodes, write_input, args.ends_cluster, extra_env=env, restored=pids)
-        else:
-            branch_file.write_text(f"salt {salt}\n")
+        # Back to the checkpoint: its files, then its processes.
+        shutil.rmtree(run_dir)
+        copy_tree(snap / "files", run_dir)
+        branch_file.write_text(f"salt {salt}\n")
+        restores = [subprocess.Popen(CRIU + ["restore", "-d", "-D", str(snap / f"node-{i}"), "-o", f"restore-{salt}.log"])
+                    for i in range(len(nodes))]
+        if any(r.wait() for r in restores):
+            raise RuntimeError(f"criu restore failed (see {snap}/node-*/restore-{salt}.log)")
+        cluster = Cluster(run_dir, nodes, write_input, args.ends_cluster, extra_env=env, restored=pids)
         codes, failed = cluster.wait(args.timeout)
         results.append({"salt": salt, "exit": codes, "failed": failed, "seconds": round(time.monotonic() - t0, 1)})
         print(f"branch {salt}: exit {codes}, {results[-1]['seconds']}s", flush=True)
