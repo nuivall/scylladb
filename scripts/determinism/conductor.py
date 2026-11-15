@@ -236,6 +236,29 @@ def copy_tree(src, dst, skip=()):
             shutil.copystat(pathlib.Path(root) / f, dst / rel / f)
 
 
+def kill_descendants():
+    """SIGKILLs every process below this one (the nodes, restored ones too:
+    the conductor is their subreaper)."""
+    def children(pid):
+        out = []
+        for task in pathlib.Path(f"/proc/{pid}/task").glob("*"):
+            try:
+                out += [int(c) for c in (task / "children").read_text().split()]
+            except OSError:
+                pass
+        return out
+    todo, seen = children(os.getpid()), []
+    while todo:
+        pid = todo.pop()
+        seen.append(pid)
+        todo += children(pid)
+    for pid in seen:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
 def run_branches(args, run_dir, nodes, write_input, manifest):
     """Runs the cluster up to the branch point (--branch-at-ms), checkpoints
     every node there with CRIU, and runs the continuation once per salt
@@ -469,7 +492,13 @@ def main():
 
     print(f"cluster seed {seed}, chaos {args.chaos}, {len(nodes)} nodes, run dir {run_dir}")
     if args.branches:
-        branches = run_branches(args, run_dir, nodes, write_input, manifest)
+        try:
+            branches = run_branches(args, run_dir, nodes, write_input, manifest)
+        except BaseException:
+            # Never leave nodes behind (e.g. frozen at the branch point after
+            # a failed checkpoint): they would hold memory and run forever.
+            kill_descendants()
+            raise
         if len(branches) > 1 or isinstance(branches[0], dict):
             manifest.update({"branch_at_ms": args.branch_at_ms, "branches": branches})
             codes, failed = branches[0]["exit"], branches[0]["failed"]
