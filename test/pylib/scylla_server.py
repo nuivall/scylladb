@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import uuid
+import zlib
 from asyncio.subprocess import Process
 from io import BufferedWriter
 from typing import Any, Dict, List, NamedTuple, NoReturn, Optional, Union
@@ -224,6 +225,42 @@ async def get_scylla_2026_1_description(build_mode: str) -> ScyllaVersionDescrip
         argv=[],
     )
 
+_sim_chaos_nodes: Dict[str, int] = {}
+
+
+def sim_chaos_seed(server_id: int) -> Optional[int]:
+    """With SCYLLA_TEST_SIM_CHAOS=<seed>:<chaos>, the chaos seed of a new
+    node: derived from the seed, the test that adds the node (without
+    test.py's .<mode>.<n> repeat suffix) and the node's index in that test,
+    so that a rerun or a --repeat of a failing test gets the same node seeds.
+    Outside a test, from the server id."""
+    spec = os.environ.get("SCYLLA_TEST_SIM_CHAOS")
+    if not spec:
+        return None
+    seed = int(spec.partition(":")[0])
+    test = os.environ.get("PYTEST_CURRENT_TEST", "").rsplit(" (", 1)[0]
+    if not test:
+        return seed * 1000 + int(server_id)
+    index = _sim_chaos_nodes.get(test, 0)
+    _sim_chaos_nodes[test] = index + 1
+    test = re.sub(r"\.[a-z]+\.\d+(?=$|\[)", "", test)
+    return zlib.crc32(f"{seed}:{test}:{index}".encode()) & 0x7fffffff
+
+
+def sim_chaos_options(sim_seed: Optional[int], exe: pathlib.Path) -> List[str]:
+    """Flakiness hunting: with SCYLLA_TEST_SIM_CHAOS=<seed>:<chaos> in the
+    environment, every node runs in seastar's chaos mode (task order, extra
+    preemptions, delivery and timer delays decided from a seed; see
+    docs/dev/deterministic-runtime.md), each with a seed of its own
+    (sim_chaos_seed()) that it keeps across restarts, so that a test leaning
+    on timing fails more often.  Only binaries built from this tree know these
+    options: the older releases that upgrade tests start run as they are."""
+    if sim_seed is None or not exe.is_relative_to(pathlib.Path(__file__).resolve().parents[2] / "build"):
+        return []
+    chaos = os.environ["SCYLLA_TEST_SIM_CHAOS"].partition(":")[2]
+    return ["--sim-mode", "chaos", "--sim-seed", str(sim_seed), "--sim-chaos", chaos or "0.5"]
+
+
 # [--smp, 1], [--smp, 2] -> [--smp, 2]
 # [--smp, 1], [--smp] -> [--smp]
 # [--smp, 1], [--smp, __missing__] -> [--smp]
@@ -231,22 +268,6 @@ async def get_scylla_2026_1_description(build_mode: str) -> ScyllaVersionDescrip
 # [--smp=1], [--smp=2] -> [--smp, 2]
 # [--smp=1], [--smp=__remove__] -> []
 # [--overprovisioned, --smp=1, --abort-on-ebadf], [--smp=2] -> [--overprovisioned, --smp=2, --abort-on-ebadf]
-def sim_chaos_options(server_id: int, exe: pathlib.Path) -> List[str]:
-    """Flakiness hunting: with SCYLLA_TEST_SIM_CHAOS=<seed>:<chaos> in the
-    environment, every node runs in seastar's chaos mode (task order, extra
-    preemptions, delivery and timer delays decided from a seed; see
-    docs/dev/deterministic-runtime.md), each with a seed of its own that it
-    keeps across restarts, so that a test leaning on timing fails more often.
-    Only binaries built from this tree know these options: the older releases
-    that upgrade tests start run as they are."""
-    spec = os.environ.get("SCYLLA_TEST_SIM_CHAOS")
-    if not spec or not exe.is_relative_to(pathlib.Path(__file__).resolve().parents[2] / "build"):
-        return []
-    seed, _, chaos = spec.partition(":")
-    return ["--sim-mode", "chaos", "--sim-seed", str(int(seed) * 1000 + int(server_id)),
-            "--sim-chaos", chaos or "0.5"]
-
-
 def merge_cmdline_options(
         base: List[str], override: List[str], appending_options: List[str] = ["--logger-log-level"]) -> List[str]:
     if len(override) == 0:
@@ -355,6 +376,7 @@ class ScyllaServer:
                  property_file: Dict[str, Any],
                  append_env: Dict[str, str]) -> None:
         self.server_id = ServerNum(ScyllaServer.newid())
+        self.sim_seed = sim_chaos_seed(self.server_id)
         xdist_worker_id = get_xdist_worker_id()
         # this variable needed to make a cleanup after server is not needed anymore
         self.maintenance_socket_dir = tempfile.TemporaryDirectory(
@@ -922,7 +944,7 @@ class ScyllaServer:
         self.cmd = await asyncio.create_subprocess_exec(
             self.exe,
             *(self.cmdline_options if cmdline_options_override is None else cmdline_options_override),
-            *sim_chaos_options(self.server_id, self.exe),
+            *sim_chaos_options(self.sim_seed, self.exe),
             cwd=self.workdir,
             stderr=self.log_file,
             stdout=self.log_file,
