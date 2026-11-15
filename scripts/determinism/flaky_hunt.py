@@ -5,14 +5,15 @@
 # SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
 #
 """Hunt for Python tests that are not robust to timing: run them through
-test.py once as they are (the baseline), then in rounds where every node
-runs in seastar's chaos mode (--sim-mode chaos: task order, extra
-preemptions, cross-shard and I/O delivery and timer delays decided from a
-seed, on real time and the real network; see test/pylib/scylla_server.py
-sim_chaos_options()).  A test that passes the baseline and fails under
-chaos likely leans on timing (a missing wait, an assumed order, a too-short
-timeout); each such failure is retried with its seed to see how often it
-fails, and everything goes into <work dir>/report.json and report.md.
+test.py in rounds where every node runs in seastar's chaos mode (--sim-mode
+chaos: task order, extra preemptions, delayed cross-shard and I/O delivery,
+timer jitter, reactor stalls and slow network windows of up to seconds,
+decided from a seed, on real time and the real network; see
+test/pylib/scylla_server.py sim_chaos_options()).  Each test that fails
+under chaos is rerun under load, with its seed and without chaos: one that
+fails only with chaos likely leans on timing (a missing wait, an assumed
+order, a too-short timeout).  Everything goes into <work dir>/report.json
+and report.md.
 
 Example:
 
@@ -105,6 +106,9 @@ def main():
                              " seed and without chaos")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--timeout", type=int, default=1800)
+    parser.add_argument("--baseline", action="store_true",
+                        help="also run every test once without chaos first, and count only the failures of tests that"
+                             " passed it")
     parser.add_argument("--resume", action="store_true", help="reuse the rounds an earlier run finished")
     args = parser.parse_args()
 
@@ -119,16 +123,17 @@ def main():
     (work / "tests.txt").write_text("".join(f + "\n" for f in files))
     print(f"{len(files)} test files", flush=True)
 
-    baseline = run_round(args, "baseline", files, None)
+    # Optional: the reruns without chaos tell chaos-only failures apart.
+    baseline = run_round(args, "baseline", files, None) if args.baseline else {}
     chaos_rounds = {}
     for seed in args.seeds.split(","):
         chaos_rounds[seed] = run_round(args, f"seed{seed}", files, f"{seed}:{args.chaos}")
 
-    # Chaos-only failures: passed the baseline, failed under some seed.
+    # Failures under some seed (and, with --baseline, not without chaos).
     suspects = {}
     for seed, results in chaos_rounds.items():
         for test_id, (outcome, msg) in results.items():
-            if outcome == "failed" and baseline.get(test_id, ("missing", ""))[0] == "passed":
+            if outcome == "failed" and (not args.baseline or baseline.get(test_id, ("missing", ""))[0] == "passed"):
                 suspects.setdefault(test_id, []).append({"seed": seed, "message": msg})
 
     # How often does each fail again with its (first) failing seed, and
@@ -153,8 +158,9 @@ def main():
             t for t, (o, _) in baseline.items() if o == "failed"), "suspects": report}, indent=2))
 
     lines = [f"# Chaos flakiness hunt ({args.mode}, chaos {args.chaos}, seeds {args.seeds})", "",
-             f"{len(files)} test files, {len(baseline)} test cases; "
-             f"{sum(1 for o, _ in baseline.values() if o == 'failed')} failed without chaos (not counted).", ""]
+             f"{len(files)} tests" + (f", {len(baseline)} test cases; "
+             f"{sum(1 for o, _ in baseline.values() if o == 'failed')} failed without chaos (not counted)."
+             if args.baseline else "."), ""]
     for r in report:
         lines += [f"## {r['test']}", "",
                   f"- failed under chaos seeds: {', '.join(f['seed'] for f in r['failures'])}",
