@@ -231,14 +231,16 @@ async def get_scylla_2026_1_description(build_mode: str) -> ScyllaVersionDescrip
 # [--smp=1], [--smp=2] -> [--smp, 2]
 # [--smp=1], [--smp=__remove__] -> []
 # [--overprovisioned, --smp=1, --abort-on-ebadf], [--smp=2] -> [--overprovisioned, --smp=2, --abort-on-ebadf]
-def sim_chaos_options(server_id: int) -> List[str]:
+def sim_chaos_options(server_id: int, exe: pathlib.Path) -> List[str]:
     """Flakiness hunting: with SCYLLA_TEST_SIM_CHAOS=<seed>:<chaos> in the
     environment, every node runs in seastar's chaos mode (task order, extra
     preemptions, delivery and timer delays decided from a seed; see
     docs/dev/deterministic-runtime.md), each with a seed of its own that it
-    keeps across restarts, so that a test leaning on timing fails more often."""
+    keeps across restarts, so that a test leaning on timing fails more often.
+    Only binaries built from this tree know these options: the older releases
+    that upgrade tests start run as they are."""
     spec = os.environ.get("SCYLLA_TEST_SIM_CHAOS")
-    if not spec:
+    if not spec or not exe.is_relative_to(pathlib.Path(__file__).resolve().parents[2] / "build"):
         return []
     seed, _, chaos = spec.partition(":")
     return ["--sim-mode", "chaos", "--sim-seed", str(int(seed) * 1000 + int(server_id)),
@@ -920,7 +922,7 @@ class ScyllaServer:
         self.cmd = await asyncio.create_subprocess_exec(
             self.exe,
             *(self.cmdline_options if cmdline_options_override is None else cmdline_options_override),
-            *sim_chaos_options(self.server_id),
+            *sim_chaos_options(self.server_id, self.exe),
             cwd=self.workdir,
             stderr=self.log_file,
             stdout=self.log_file,
