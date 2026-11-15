@@ -85,10 +85,19 @@ def parse_round(tmp):
     return results
 
 
-def test_file_of(test_id):
-    # classname is the dotted module path, e.g. cluster.test_x
-    module = test_id.split("::")[0]
-    return "test/" + module.replace(".", "/") + ".py"
+def node_id(test_id, mode):
+    """The pytest node id of a junit test id (classname::name): classname is
+    the dotted module path (cluster.test_x), with the class last for a test
+    in a class (cluster.dtest.auth_test.TestAuth); test.py names cases
+    <name>.<mode>.<repeat>, pytest wants <name>."""
+    classname, name = test_id.split("::", 1)
+    name = re.sub(rf"\.{re.escape(mode)}\.\d+$", "", name)
+    parts = classname.split(".")
+    for k in range(len(parts), 0, -1):
+        path = "test/" + "/".join(parts[:k]) + ".py"
+        if (REPO / path).is_file():
+            return "::".join([path, *parts[k:], name])
+    return f"test/{'/'.join(parts)}.py::{name}"
 
 
 def main():
@@ -141,11 +150,7 @@ def main():
     report = []
     for test_id, failures in sorted(suspects.items()):
         seed = failures[0]["seed"]
-        test = test_id.split("::")[0].replace(".", "/")
-        # test.py names cases <name>.<mode>.<repeat>; pytest wants <name>.
-        name = test_id.split("::", 1)[1]
-        name = re.sub(rf"\.{re.escape(args.mode)}\.\d+$", "", name)
-        node = f"test/{test}.py::{name}"
+        node = node_id(test_id, args.mode)
         # Reruns under load, as the rounds ran: several copies at once.
         base = re.sub(r"\.\d+$", "", test_id)
 
