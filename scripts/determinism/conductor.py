@@ -234,6 +234,13 @@ def copy_tree(src, dst, skip=()):
         for f in files:
             if str(rel / f) in skip:
                 continue
+            if f == "cluster.state":
+                # Large and only memory-mapped (no direct I/O, so shared
+                # extents do not matter): a reflink when the file system
+                # can, instead of reading it all.
+                subprocess.run(["cp", "--reflink=auto", "--sparse=always", "--preserve=all",
+                                str(pathlib.Path(root) / f), str(dst / rel / f)], check=True)
+                continue
             with open(pathlib.Path(root) / f, "rb") as i, open(dst / rel / f, "wb") as o:
                 while chunk := i.read(1 << 20):
                     if chunk.count(0) == len(chunk):
@@ -286,8 +293,10 @@ def run_branches(args, run_dir, nodes, write_input, nemesis, manifest):
             shutil.rmtree(run_dir)
             copy_tree(snap / "files", run_dir)
             branch_file.write_text(f"salt {salt}\n")
-            for i in range(len(nodes)):
-                subprocess.run(CRIU + ["restore", "-d", "-D", str(snap / f"node-{i}"), "-o", "restore.log"], check=True)
+            restores = [subprocess.Popen(CRIU + ["restore", "-d", "-D", str(snap / f"node-{i}"), "-o", "restore.log"])
+                        for i in range(len(nodes))]
+            if any(r.wait() for r in restores):
+                raise RuntimeError(f"criu restore failed (see {snap}/node-*/restore.log)")
             cluster = Cluster(run_dir, nodes, write_input, nemesis, args.ends_cluster, extra_env=env,
                               restored=(pids, incarnations))
         else:
