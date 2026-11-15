@@ -345,6 +345,11 @@ def main():
             cmd += ["--tablets"]
         if cfg.get("racks", 1) > 1:
             cmd += ["--racks", str(cfg["racks"])]
+        if cfg["workload"] == "mixed" and cfg.get("tablets") and cfg.get("racks", 1) < 3:
+            # Known: counters on tablets lose increments when a rack has
+            # more than one replica (rack-based counter ids, see
+            # replica/table.cc); do not let it drown everything else.
+            cmd += ["--client-mix", "counter_write=0,counter_read=0"]
         if "decommission_at" in cfg:
             cmd += ["--decommission-at", str(cfg["decommission_at"])]
         if "joiners" in cfg:

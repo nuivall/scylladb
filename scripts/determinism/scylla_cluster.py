@@ -134,6 +134,8 @@ def main():
                              " so that the nemesis has time to strike")
     parser.add_argument("--lwt", action="store_true",
                         help="register workload through LWT: conditional writes, SERIAL reads")
+    parser.add_argument("--client-mix", default="",
+                        help="mixed workload: operation weights (see perf-cql-raw --mix)")
     parser.add_argument("--racks", type=int, default=1,
                         help="put node i in rack i %% RACKS (default: all in one rack)")
     parser.add_argument("--tablets", action="store_true",
@@ -185,6 +187,8 @@ def main():
             client_args += f" --operations-per-shard 0 --duration {args.client_seconds}"
         else:
             client_args += f" --operations-per-shard {args.client_ops}"
+        if args.client_mix:
+            client_args += f" --mix {args.client_mix}"
         if args.lwt:
             client_args += " --lwt 1"
         elif "clock_skew_ms=" in args.nemesis:
