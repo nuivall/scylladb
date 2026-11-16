@@ -206,8 +206,9 @@ start, so the run follows the earlier branches to the new point.
   decisions each stream took), so they follow it up to the first changed
   decision and then diverge; the others change one setting of the entry.
 * `--branch-share` of the guided runs re-run a corpus entry and branch it
-  at a random point of its workload: branch 0 goes on as the entry did,
-  and each other branch gets a recipe of one or two changes -- a new salt
+  at a random point of its workload: branch 0 takes only its salt (which
+  makes it differ from the entry from there on, as every salt does), and
+  each other branch gets a recipe of one or two changes -- a new salt
   only, a forced stall of a node, a slow network window, another chaos
   level.  Which kinds are drawn follows how much new coverage per real
   second each has brought so far (`ops.json`), with a floor so none

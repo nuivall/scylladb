@@ -291,6 +291,38 @@ KNOWN_BUGS = [
 KNOWN_COUNTER = "known:counter-ids-by-rack"
 
 
+PER_SECOND = re.compile(r"^([\d.]+) tps \(.*?(\d+) errors\)", re.M)
+MIXED = re.compile(r"^Mixed: .*?writes (\d+), reads (\d+), deletes (\d+), batches (\d+), scans (\d+), counter writes (\d+),"
+                   r" counter reads (\d+), schema changes (\d+); (\d+) errors", re.M)
+REGISTER = re.compile(r"^Register: (\d+) writes acknowledged, (\d+) reads checked", re.M)
+
+
+def client_stats(text):
+    """What the client did: operations that succeeded, requests that failed
+    (errors), and for registers the writes acknowledged and reads checked
+    -- so that a passing run that did next to nothing shows."""
+    st = {}
+    if (m := MIXED.search(text)):
+        nums = [int(x) for x in m.groups()]
+        st["ops"], st["errors"] = sum(nums[:-1]), nums[-1]
+    else:
+        lines = PER_SECOND.findall(text)
+        st["ops"] = round(sum(float(t) for t, _ in lines))
+        st["errors"] = sum(int(e) for _, e in lines)
+    if (m := REGISTER.search(text)):
+        st["acks"], st["checks"] = int(m.group(1)), int(m.group(2))
+    return st
+
+
+def disrupted(cfg):
+    """Whether anything in the run may make requests fail without a bug:
+    chaos (stalls, slow windows), a branch recipe that stalls, slows or
+    raises chaos, or a topology change (connections to a leaving node)."""
+    if cfg.get("chaos") or "decommission_at" in cfg or "joiners" in cfg:
+        return True
+    return any(r.get("recipe", {}).get(k) for r in cfg.get("chain", []) for k in ("stall", "slow", "chaos"))
+
+
 def known_bug(run_dir, codes):
     for i in range(len(codes) - 1):
         text = (run_dir / f"node-{i}" / "output.txt").read_text(errors="replace")
@@ -336,6 +368,13 @@ def classify(run_dir, cfg=None):
         return "server-exit", manifest
     if manifest.get("failed") is not None:
         return "failed", manifest
+    st = client_stats(client)
+    if st["ops"] < 10 or st["errors"] > st["ops"]:
+        # Passing says little: the client hardly got anything through.
+        return "starved", manifest
+    if st["errors"] and cfg is not None and not disrupted(cfg):
+        # Requests failed with nothing that could explain it.
+        return "unexplained-errors", manifest
     return "ok", manifest
 
 
@@ -354,6 +393,8 @@ def main():
                         help="share of guided runs that re-run a corpus entry and branch it (CRIU) at a point of"
                              " its workload into several continuations")
     parser.add_argument("--branches-per-run", type=int, default=4)
+    parser.add_argument("--keep-errors", type=int, default=3,
+                        help="keep this many passing runs whose client saw request errors, to check what caused them")
     parser.add_argument("--replay-all", action="store_true",
                         help="replay every run and branch (not only failures), to measure reproducibility")
     args = parser.parse_args()
@@ -367,6 +408,7 @@ def main():
     corpus_file = work / "corpus.jsonl"
     corpus = [json.loads(line) for line in corpus_file.read_text().splitlines()] if corpus_file.exists() else []
     ops = OpStats(work / "ops.json")
+    kept_errors = 0
     for n in range(args.runs):
         branching = None
         plan = None
@@ -390,8 +432,9 @@ def main():
                     prefix = []
                     branching = 60_000 + rng.randrange(cfg["client_seconds"] * 1000)
                 cfg["prefix"] = prefix
-                # Branch 0 goes on as the run did; each other one changes
-                # something at the branch point.
+                # Branch 0 only takes its salt (mixed in like any other, so
+                # it does not go on as the parent did); each other one may
+                # change more at the branch point.
                 plan = [({}, [])] + [branch_recipe(cfg, ops, rng) for _ in range(args.branches_per_run)]
             elif parent.get("decisions") and r < 0.75:
                 # AFL-style decision flips.
@@ -465,7 +508,7 @@ def main():
             if not edges and args.guided and n == 0:
                 print("no edge coverage: the build was not configured with --sim-coverage; runs are random")
             new_edges, rare_buckets = virgin.merge(edges)
-            if salt:
+            if salt is not None:
                 ops.record(plan[salt][1] or ["salt"], len(new_edges) + rare_buckets, elapsed / len(outcomes))
             if new_edges or rare_buckets:
                 # A sample of the edges it reached first, to tell later how
@@ -475,7 +518,12 @@ def main():
                 corpus.append(entry_cfg)
                 with open(corpus_file, "a") as f:
                     f.write(json.dumps(entry_cfg) + "\n")
-            entry = dict(ocfg, cmd=shlex.join(cmd), verdict=verdict, exit=manifest.get("exit"),
+            client_out = out_dir / f"node-{len(manifest.get('exit') or [])- 1}" / "output.txt"
+            stats = client_stats(client_out.read_text(errors="replace")) if client_out.exists() else {}
+            if verdict == "ok" and stats.get("errors") and kept_errors < args.keep_errors:
+                kept_errors += 1
+                keep = True
+            entry = dict(ocfg, cmd=shlex.join(cmd), verdict=verdict, exit=manifest.get("exit"), client=stats,
                          server_exits=sum(1 for c in (manifest.get("exit") or [])[:-1] if isinstance(c, int) and c > 0),
                          edges=len(edges),
                          new_edges=len(new_edges), rare_buckets=rare_buckets,
@@ -499,7 +547,7 @@ def main():
                 f.write(json.dumps(entry) + "\n")
             label = f" branch {salt}@{branching}ms depth {len(cfg['prefix']) + 1} {json.dumps(plan[salt][0])}" \
                 if salt is not None else ""
-            print(f"[{n + 1}/{args.runs}]{label} {verdict} seed={cfg['seed']} nodes={cfg['nodes']} chaos={cfg['chaos']}"
+            print(f"[{n + 1}/{args.runs}]{label} {verdict} ops={stats.get('ops')} errors={stats.get('errors')} seed={cfg['seed']} nodes={cfg['nodes']} chaos={cfg['chaos']}"
                   f" {cfg['workload']}/{cfg.get('consistency', 'quorum')}"
                   f"{' decommission' if 'decommission_at' in cfg else ''}{' join' if 'joiners' in cfg else ''}"
                   f" edges={len(edges)} new={len(new_edges)}+{rare_buckets}"
