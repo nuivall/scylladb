@@ -74,6 +74,10 @@ class Cluster:
         # another shell diverged.
         self.env = dict(PATH="/usr/local/bin:/usr/bin:/bin", HOME=os.environ.get("HOME", "/"), LANG="C.UTF-8",
                         SEASTAR_SIM_CLOCK="1", **(extra_env or {}))
+        # Debugging knobs (they only add output): passed through.
+        for k in ("SEASTAR_SIM_BACKTRACE_AT", "SEASTAR_SIM_CLOCK_BACKTRACE_AT"):
+            if k in os.environ:
+                self.env[k] = os.environ[k]
         if DECISION_LOG:
             # Every decision of every node, for divergence hunts (inside the
             # run directory: snapshotted and restored with it).
