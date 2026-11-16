@@ -218,9 +218,12 @@ class OpStats:
     """How productive each kind of branch change has been: new coverage
     (edges, and rare hit-count buckets) per real second of the branches
     that used it.  Kinds are drawn in proportion, with a floor so none
-    starves -- the profile that guides what the snapshots explore."""
+    starves -- the profile that guides what the snapshots explore.  Every
+    branch also has a new salt, so one try says little: each kind's rate
+    starts from the average of all, as if it had PRIOR average tries."""
 
-    FLOOR = 0.1
+    FLOOR = 0.25
+    PRIOR = 3
 
     def __init__(self, path):
         self.path = path
@@ -229,9 +232,13 @@ class OpStats:
             self.stats.setdefault(op, {"tries": 0, "gain": 0, "seconds": 0.0})
 
     def rate(self, op):
+        tries = sum(st["tries"] for st in self.stats.values())
+        if not tries:
+            return 1.0
+        gain = sum(st["gain"] for st in self.stats.values()) / tries
+        seconds = sum(st["seconds"] for st in self.stats.values()) / tries
         st = self.stats[op]
-        # Optimistic before it has been tried: one gain in a minute.
-        return (st["gain"] + 1) / (st["seconds"] + 60)
+        return (st["gain"] + self.PRIOR * gain + 1) / (st["seconds"] + self.PRIOR * seconds + 1)
 
     def pick(self, rng):
         rates = {op: self.rate(op) for op in BRANCH_OPS}

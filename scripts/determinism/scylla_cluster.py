@@ -153,10 +153,14 @@ def main():
             client_args += " --keyspace-options \"AND tablets = {'enabled': true}\""
         if args.decommission_at is not None:
             client_args += f" --topology {args.decommission_at}:decommission:127.0.0.{args.nodes}"
+        # A request that fails (e.g. times out while a node stalls) is no
+        # finding by itself: the oracles judge what was acknowledged (a
+        # failed write may or may not have applied).  Go on.
+        client_args += " --continue-after-error 1"
         if args.decommission_at is not None or args.joiners:
             # Survive servers that leave (their connections break) or are not
             # up yet: reconnect.
-            client_args += " --continue-after-error 1 --connection-per-request 1"
+            client_args += " --connection-per-request 1"
         # Any server coordinates.
         client_args += " --coordinators " + ",".join(f"127.0.0.{i + 1}" for i in range(servers))
         nodes.append(f"{scylla} perf-cql-raw --remote-host 127.0.0.1 --startup-delay {args.client_delay}"
