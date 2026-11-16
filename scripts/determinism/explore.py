@@ -47,10 +47,12 @@ def random_config(rng, args):
         "seed": rng.randrange(1 << 31),
         "chaos": rng.choice([0, 0.25, 0.5, 0.5, 1]),
         "nodes": nodes,
+        # Several shards per node: cross-shard traffic and its delivery order.
+        "smp": rng.choice([1, 1, 2]),
     }
     # Mostly realistic traffic (see mixed_workload in perf_cql_raw.cc).
     cfg["workload"] = rng.choice(["mixed", "mixed", "mixed", "register", "write"])
-    cfg["client_seconds"] = rng.choice([0, 30, 60, 120])
+    cfg["client_seconds"] = rng.choice([0, 30, 60, 120, 240])
     if cfg["workload"] in ("register", "mixed"):
         cfg["consistency"] = rng.choice(["quorum", "quorum", "lwt", "strong"])
     if cfg["client_seconds"]:
@@ -58,7 +60,7 @@ def random_config(rng, args):
         if nodes >= 4 and rng.random() < 0.3:
             cfg["decommission_at"] = rng.choice([5, 15, cfg["client_seconds"] // 2])
         if rng.random() < 0.3:
-            cfg["joiners"] = 1
+            cfg["joiners"] = rng.choice([1, 1, 2])
             cfg["join_at"] = rng.choice([5, 15, 30])
     cfg["tablets"] = rng.random() < 0.5
     # One rack (all replicas share it), or one rack per node of the first three.
@@ -259,10 +261,10 @@ class OpStats:
 
 def branch_recipe(cfg, ops, rng):
     """A recipe for one branch (see conductor.py branch_text()) of a run of
-    cfg: one or two changes, of the kinds the stats favour."""
+    cfg: one to three changes, of the kinds the stats favour."""
     recipe = {}
     used = []
-    for _ in range(rng.choice([1, 1, 2])):
+    for _ in range(rng.choice([1, 2, 3])):
         op = ops.pick(rng)
         used.append(op)
         node = rng.randrange(cfg["nodes"])
@@ -470,6 +472,8 @@ def main():
                "--seed", str(cfg["seed"]), "--chaos", str(cfg["chaos"]), "--run-dir", str(run_dir),
                "--timeout", str(args.timeout)]
         cmd += ["--client-workload", cfg["workload"]]
+        if cfg.get("smp", 1) > 1:
+            cmd += ["--smp", str(cfg["smp"])]
         if cfg["client_seconds"]:
             cmd += ["--client-seconds", str(cfg["client_seconds"])]
         if cfg.get("consistency") in ("lwt", "strong"):
