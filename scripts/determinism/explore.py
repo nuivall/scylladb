@@ -134,7 +134,9 @@ class Virgin:
     def rarity(self, covers):
         """How rare the rarest of these edges still is: the fewest runs that
         reached one of them."""
-        return min((self.hits[e] for e in covers if e < len(self.hits)), default=1)
+        # At least 1: a corpus kept from another coverage map (a new build)
+        # names edges this map has not counted yet.
+        return max(1, min((self.hits[e] for e in covers if e < len(self.hits)), default=1))
 
 
 def pick_parent(corpus, virgin, rng):
