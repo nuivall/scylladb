@@ -326,6 +326,18 @@ def disrupted(cfg):
     return any(r.get("recipe", {}).get(k) for r in cfg.get("chain", []) for k in ("stall", "slow", "chaos"))
 
 
+# An LWT accept that some replicas accept and others reject (they promised
+# a higher ballot: a concurrent SERIAL read of the register, which runs a
+# Paxos round of its own) ends in this timeout, with no replica errors
+# (accept_proposal in service/storage_proxy.cc).  Contention, not a fault.
+LWT_CONTENTION = re.compile(r"write timeout due to uncertainty\. Replica errors: $")
+
+
+def contention_only(st):
+    kinds = st.get("error_kinds", {})
+    return sum(kinds.values()) == st["errors"] and all(LWT_CONTENTION.search(k) for k in kinds)
+
+
 def known_bug(run_dir, codes):
     for i in range(len(codes) - 1):
         text = (run_dir / f"node-{i}" / "output.txt").read_text(errors="replace")
@@ -375,7 +387,7 @@ def classify(run_dir, cfg=None):
     if st["ops"] < 10 or st["errors"] > st["ops"]:
         # Passing says little: the client hardly got anything through.
         return "starved", manifest
-    if st["errors"] and cfg is not None and not disrupted(cfg):
+    if st["errors"] and cfg is not None and not disrupted(cfg) and not contention_only(st):
         # Requests failed with nothing that could explain it.
         return "unexplained-errors", manifest
     return "ok", manifest
