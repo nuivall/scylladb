@@ -67,7 +67,13 @@ class Cluster:
             with open(self.shared, "wb") as f:
                 f.truncate(CLUSTER_FILE_SIZE)
         # Virtual time from the first clock read (see seastar/src/core/sim.cc).
-        self.env = dict(os.environ, SEASTAR_SIM_CLOCK="1", **(extra_env or {}))
+        # A fixed environment, not the caller's: the environment is copied
+        # onto the stack and into the heap at startup, so its size moves
+        # addresses, and with the system allocator (sanitizer builds) heap
+        # addresses decide pointer-keyed orders -- a replay started from
+        # another shell diverged.
+        self.env = dict(PATH="/usr/local/bin:/usr/bin:/bin", HOME=os.environ.get("HOME", "/"), LANG="C.UTF-8",
+                        SEASTAR_SIM_CLOCK="1", **(extra_env or {}))
         if DECISION_LOG:
             # Every decision of every node, for divergence hunts (inside the
             # run directory: snapshotted and restored with it).
@@ -499,6 +505,8 @@ def comparable_output(path):
             continue
         if line.startswith("pid: ") or "Backtrace:" in line or line.lstrip().startswith("0x"):
             continue
+        # Sanitizer reports start their lines with the pid: ==1234==.
+        line = re.sub(r"^==\d+==", "==PID==", line)
         keep.append(re.sub(r"\s*[\d.]+ (insns|cycles)/op", r" # \1/op", line))
     return keep
 
