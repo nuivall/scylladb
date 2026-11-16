@@ -37,7 +37,7 @@ named streams, each with its own generator derived from
 | `user`     | application randomness (`utils::random_seed()`), OS entropy |
 | `schedule` | which shard of the simulation runs next                   |
 | `net`      | simulated network: delivery latency                       |
-| `nemesis`  | unused (no faults; kept so stream numbers do not change)  |
+| `disruption` | when a shard stalls or a node's network is slow, and for how long |
 
 Never add a perturbation that reads the real clock, `std::random_device`
 or an unseeded RNG: it would make runs irreproducible.
@@ -76,6 +76,15 @@ Chaos is timing only -- task order, preemption points, cross-shard and I/O
 delivery, timer jitter, and network latency in the simulated network --
 never a fault: nothing fails on purpose.
 
+Above 0, chaos also brings **disruptions**, seconds-long hiccups scheduled
+on virtual time from the `disruption` stream: now and then (every 5 s to
+60 s / chaos) a shard stalls for 10 ms to 5 s x chaos -- it does not run,
+as on a starved CPU, while the rest of the cluster goes on -- and a node's
+network is slow for 100 ms to 4 s x chaos, each message sent meanwhile
+taking 1 ms to 500 ms x chaos more.  About a third of the nodes (by seed)
+are hit four times as often.  At chaos 0.25 to 0.5 shards are stalled
+about 2% of the time.
+
 Events from outside the simulation (a real file descriptor becoming ready,
 another thread waking a shard or freeing its memory, every shard waiting
 for the outside world) make a run irreproducible; the runtime logs a
@@ -90,6 +99,8 @@ decision count and hash each shard ended with.  `--sim-repro-out FILE`
 writes it; `--sim-repro FILE` (with the same command line otherwise)
 replays the run, refuses a different build, and aborts if any shard ends
 with a different hash, so a repro that does not reproduce fails loudly.
+The hash covers each decision's value and the virtual time it was taken
+at, so a replay whose clock drifts (e.g. one more clock read) fails too.
 `SEASTAR_SIM_REPRO` and `SEASTAR_SIM_REPRO_OUT` in the environment do the
 same as the options; a file without a build id and expectations just
 starts a run with its seed and parameters.
@@ -143,6 +154,31 @@ SERIAL reads); `--strong` on strongly consistent tables (keyspace
 `consistency = 'global'`).  The client reports how many writes were
 acknowledged and reads checked.
 
+### Branching from a checkpoint
+
+`conductor.py --branch-at-ms T --branches N` runs the cluster up to
+virtual time T, where the first turn at T or later waits for the branch
+file (`SEASTAR_SIM_BRANCH_AT_MS`, `SEASTAR_SIM_BRANCH_FILE`, see
+`maybe_branch()` in seastar/src/core/sim.cc) -- a consistent cut of the
+whole simulation.  The conductor checkpoints every node there with CRIU
+(the nodes end), and restores the checkpoint once per branch 0..N, each
+with its own branch file.  A branch replays from scratch
+(`conductor.py --replay RUN --branch B`, with the file there from the
+start): the checkpoint only saves the prefix's time.  Nothing that runs
+while the nodes wait may read the virtual clock or allocate (signals,
+loggers, polling the file with streams): a replay does not wait.
+
+The branch file is `salt S` (mixed into every decision stream from T on)
+and, optionally, what else the branch changes at T, one per line:
+
+    chaos X                  the chaos level from T on
+    stall NODE MS            every shard of the node stalls for MS
+    slow NODE MS DELAY_MS    the node's network is slow for MS, each
+                             message it sends DELAY_MS late
+
+`--branch-plan FILE` gives a recipe per branch (a JSON list of
+`{"chaos": X, "stall": [[node, ms]], "slow": [[node, ms, delay_ms]]}`).
+
 ## Exploring
 
 * `scripts/determinism/explore.py` runs `scylla_cluster.py` with random
@@ -163,6 +199,14 @@ acknowledged and reads checked.
   (`conductor.py --override`, the repro files' `drawn` lines say how many
   decisions each stream took), so they follow it up to the first changed
   decision and then diverge; the others change one setting of the entry.
+* `--branch-share` of the guided runs re-run a corpus entry and branch it
+  at a random point of its workload: branch 0 goes on as the entry did,
+  and each other branch gets a recipe of one or two changes -- a new salt
+  only, a forced stall of a node, a slow network window, another chaos
+  level.  Which kinds are drawn follows how much new coverage per real
+  second each has brought so far (`ops.json`), with a floor so none
+  starves.  Branches reaching new coverage join the corpus with their
+  recipe.
 * `scripts/determinism/sweep.py` runs test binaries across seeds and chaos
   levels.
 * `scripts/determinism/fuzz.py` runs a program over and over: fresh seeds
@@ -189,6 +233,9 @@ loses trace data.
 
 ## Finding where runs diverge
 
+* `conductor.py --decision-log` makes every node (and its replays) log
+  its decisions to `<run dir>/dlog`; `scripts/determinism/dlog_diff.py A B`
+  prints the first decision where two runs differ, per node and shard.
 * `--sim-decision-log PREFIX` logs every decision of a shard, with its
   number in the whole simulation, the virtual time and the shard's free
   memory, so the logs of all nodes merge into one sequence and the first
