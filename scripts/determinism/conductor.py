@@ -288,6 +288,20 @@ def write_branch_file(path, salt, recipe):
     tmp.rename(path)
 
 
+def branch_setup(run_dir, prefix, at_ms):
+    """For a branch point at at_ms after the branch points of prefix (a
+    branch of a branch: [{"at_ms", "salt", "recipe"}, ...], taken as
+    before): writes the earlier points' files, and returns the environment
+    and the file of the new point."""
+    for k, p in enumerate(prefix):
+        write_branch_file(run_dir / ("branch" if k == 0 else f"branch.{k}"), p["salt"], p.get("recipe", {}))
+    k = len(prefix)
+    branch_file = run_dir / ("branch" if k == 0 else f"branch.{k}")
+    env = {"SEASTAR_SIM_BRANCH_AT_MS": ",".join(repr(float(t)) for t in [p["at_ms"] for p in prefix] + [at_ms]),
+           "SEASTAR_SIM_BRANCH_FILE": str(run_dir / "branch")}
+    return env, branch_file
+
+
 def run_branches(args, run_dir, nodes, write_input, manifest):
     """Runs the cluster up to the branch point (--branch-at-ms), checkpoints
     every node there with CRIU, and runs the continuation once per salt
@@ -300,13 +314,13 @@ def run_branches(args, run_dir, nodes, write_input, manifest):
 
     def recipe(salt):
         return plan[salt] if salt < len(plan) else {}
-    branch_file = run_dir / "branch"
-    frozen = run_dir / "branch.frozen"
+    prefix = json.loads(pathlib.Path(args.branch_prefix).read_text()) if args.branch_prefix else []
+    env, branch_file = branch_setup(run_dir, prefix, args.branch_at_ms)
+    frozen = branch_file.with_name(branch_file.name + ".frozen")
     snap = run_dir.with_name(run_dir.name + ".snap")
     out = run_dir.with_name(run_dir.name + ".branches")
     for d in (snap, out):
         shutil.rmtree(d, ignore_errors=True)
-    env = {"SEASTAR_SIM_BRANCH_AT_MS": str(args.branch_at_ms), "SEASTAR_SIM_BRANCH_FILE": str(branch_file)}
     libc = ctypes.CDLL(None, use_errno=True)
     libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
     cluster = Cluster(run_dir, nodes, write_input, args.ends_cluster, extra_env=env)
@@ -352,7 +366,7 @@ def run_branches(args, run_dir, nodes, write_input, manifest):
         subprocess.run(CRIU + ["dump", "-t", str(pid), "-D", str(d), "-o", "dump.log"], check=True)
     for p in cluster.procs:
         p.wait()
-    copy_tree(run_dir, snap / "files", skip={"branch.frozen", "branch.tmp"})
+    copy_tree(run_dir, snap / "files", skip={frozen.name, branch_file.name + ".tmp"})
     print(f"checkpoint at {args.branch_at_ms}ms: {time.monotonic() - t0:.1f}s", flush=True)
     results = []
     for salt in range(args.branches + 1):
@@ -404,8 +418,6 @@ def replay(args):
     if args.branch is not None:
         # A branch replays from scratch: its salt is there from the start.
         expected = manifest["branches"][args.branch]
-        branch_env = {"SEASTAR_SIM_BRANCH_AT_MS": str(manifest["branch_at_ms"]),
-                      "SEASTAR_SIM_BRANCH_FILE": str(run_dir / "branch")}
         out = run_dir.with_name(run_dir.name + f".replay-branch{args.branch}")
     if orig.exists():
         sys.exit(f"{orig} exists: an interrupted replay? Move it back to {run_dir} first")
@@ -422,7 +434,8 @@ def replay(args):
             (run_dir / f).write_bytes((orig / f).read_bytes())
 
         if args.branch is not None:
-            write_branch_file(run_dir / "branch", args.branch, expected.get("recipe", {}))
+            branch_env, branch_file = branch_setup(run_dir, manifest.get("branch_prefix", []), manifest["branch_at_ms"])
+            write_branch_file(branch_file, args.branch, expected.get("recipe", {}))
         source = orig.with_name(orig.name.removesuffix(".orig") + ".branches") / str(args.branch) \
             if args.branch is not None else orig
 
@@ -506,6 +519,9 @@ def main():
     parser.add_argument("--branch-plan", metavar="JSON_FILE",
                         help="with --branches: a list of recipes, one per branch (see branch_text()), of what each"
                              " changes at the branch point besides its salt")
+    parser.add_argument("--branch-prefix", metavar="JSON_FILE",
+                        help="with --branches: branch a branch -- the branch points taken before --branch-at-ms,"
+                             " a list of {\"at_ms\", \"salt\", \"recipe\"}")
     parser.add_argument("--branch", type=int, default=None, help="with --replay: replay this branch from scratch")
     parser.add_argument("--override", action="append", default=[], metavar="NODE:SHARD:STREAM:INDEX:VALUE",
                         help="override one decision of a node (VALUE in hex), as a fuzzer"
@@ -551,7 +567,9 @@ def main():
             kill_descendants()
             raise
         if len(branches) > 1 or isinstance(branches[0], dict):
-            manifest.update({"branch_at_ms": args.branch_at_ms, "branches": branches})
+            manifest.update({"branch_at_ms": args.branch_at_ms, "branches": branches,
+                             "branch_prefix": json.loads(pathlib.Path(args.branch_prefix).read_text())
+                             if args.branch_prefix else []})
             codes, failed = branches[0]["exit"], branches[0]["failed"]
             # The run directory holds the original's continuation (salt 0).
             shutil.rmtree(run_dir)

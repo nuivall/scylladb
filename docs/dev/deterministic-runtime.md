@@ -179,6 +179,12 @@ and, optionally, what else the branch changes at T, one per line:
 `--branch-plan FILE` gives a recipe per branch (a JSON list of
 `{"chaos": X, "stall": [[node, ms]], "slow": [[node, ms, delay_ms]]}`).
 
+A branch can be branched again further on: `SEASTAR_SIM_BRANCH_AT_MS`
+lists the points (`t0,t1,...`), point k reading the branch file suffixed
+`.k` (k > 0), and `conductor.py --branch-prefix FILE` (a JSON list of
+`{"at_ms", "salt", "recipe"}`) writes the earlier points' files from the
+start, so the run follows the earlier branches to the new point.
+
 ## Exploring
 
 * `scripts/determinism/explore.py` runs `scylla_cluster.py` with random
@@ -206,7 +212,8 @@ and, optionally, what else the branch changes at T, one per line:
   level.  Which kinds are drawn follows how much new coverage per real
   second each has brought so far (`ops.json`), with a floor so none
   starves.  Branches reaching new coverage join the corpus with their
-  recipe.
+  chain of branch points; branching such an entry branches it further on
+  (up to 3 deep), exploring from states no fresh run reaches easily.
 * `scripts/determinism/sweep.py` runs test binaries across seeds and chaos
   levels.
 * `scripts/determinism/fuzz.py` runs a program over and over: fresh seeds

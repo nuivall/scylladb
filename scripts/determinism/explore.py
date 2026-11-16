@@ -212,6 +212,8 @@ def mutate(parent, rng, args):
 # What a branch can change at its branch point besides its salt (see
 # conductor.py branch_text()): timing only, no faults.
 BRANCH_OPS = ["salt", "stall", "slow", "chaos"]
+# Branches of branches, at most this deep.
+MAX_CHAIN = 3
 
 
 class OpStats:
@@ -375,9 +377,19 @@ def main():
                 # The parent's run again, branched (CRIU) at a point of its
                 # workload into several continuations: they share its prefix.
                 cfg = {k: v for k, v in parent.items()
-                       if k not in ("decisions", "covers", "branch_at_ms", "branch_salt", "recipe", "ops")}
+                       if k not in ("decisions", "covers", "branch_at_ms", "branch_salt", "recipe", "ops", "chain")}
                 cfg["parent"] = parent["seed"]
-                branching = 60_000 + rng.randrange(cfg["client_seconds"] * 1000)
+                end = 60_000 + cfg["client_seconds"] * 1000
+                chain = parent.get("chain", [])
+                if chain and len(chain) < MAX_CHAIN and chain[-1]["at_ms"] + 2000 < end:
+                    # A branch of the branch, further on: its path up to its
+                    # own point, then new continuations.
+                    prefix = chain
+                    branching = chain[-1]["at_ms"] + 1000 + rng.randrange(end - chain[-1]["at_ms"] - 1000)
+                else:
+                    prefix = []
+                    branching = 60_000 + rng.randrange(cfg["client_seconds"] * 1000)
+                cfg["prefix"] = prefix
                 # Branch 0 goes on as the run did; each other one changes
                 # something at the branch point.
                 plan = [({}, [])] + [branch_recipe(cfg, ops, rng) for _ in range(args.branches_per_run)]
@@ -386,7 +398,7 @@ def main():
                 cfg = mutate_decisions(parent, rng)
             else:
                 cfg = mutate(parent, rng, args)
-            for k in ("branch_at_ms", "branch_salt", "recipe", "ops"):
+            for k in ("branch_at_ms", "branch_salt", "recipe", "ops", "chain"):
                 cfg.pop(k, None)
         else:
             cfg = random_config(rng, args)
@@ -428,6 +440,10 @@ def main():
             plan_file.write_text(json.dumps([r for r, _ in plan]))
             cmd += ["--branch-at-ms", str(branching), "--branches", str(args.branches_per_run),
                     "--branch-plan", str(plan_file)]
+            if cfg["prefix"]:
+                prefix_file = run_dir.with_name(run_dir.name + ".prefix.json")
+                prefix_file.write_text(json.dumps(cfg["prefix"]))
+                cmd += ["--branch-prefix", str(prefix_file)]
         t0 = time.monotonic()
         # The conductor's own output, to tell why when it fails.
         with open(run_dir.with_name(run_dir.name + ".conductor.log"), "w") as log:
@@ -440,8 +456,10 @@ def main():
             outcomes = [(int(d.name), d) for d in sorted(branches_dir.iterdir(), key=lambda d: int(d.name))]
         keep = False
         for salt, out_dir in outcomes:
-            ocfg = dict(cfg, branch_at_ms=branching, branch_salt=salt, recipe=plan[salt][0], ops=plan[salt][1]) \
+            ocfg = dict(cfg, branch_at_ms=branching, branch_salt=salt, recipe=plan[salt][0], ops=plan[salt][1],
+                        chain=cfg["prefix"] + [{"at_ms": branching, "salt": salt, "recipe": plan[salt][0]}]) \
                 if salt is not None else cfg
+            ocfg.pop("prefix", None)
             verdict, manifest = classify(out_dir, ocfg)
             edges = run_coverage(out_dir)
             if not edges and args.guided and n == 0:
@@ -479,7 +497,8 @@ def main():
                     keep = True
             with open(results, "a") as f:
                 f.write(json.dumps(entry) + "\n")
-            label = f" branch {salt}@{branching}ms {json.dumps(plan[salt][0])}" if salt is not None else ""
+            label = f" branch {salt}@{branching}ms depth {len(cfg['prefix']) + 1} {json.dumps(plan[salt][0])}" \
+                if salt is not None else ""
             print(f"[{n + 1}/{args.runs}]{label} {verdict} seed={cfg['seed']} nodes={cfg['nodes']} chaos={cfg['chaos']}"
                   f" {cfg['workload']}/{cfg.get('consistency', 'quorum')}"
                   f"{' decommission' if 'decommission_at' in cfg else ''}{' join' if 'joiners' in cfg else ''}"
@@ -490,6 +509,7 @@ def main():
                 shutil.rmtree(d, ignore_errors=True)
             run_dir.with_name(run_dir.name + ".conductor.log").unlink(missing_ok=True)
             run_dir.with_name(run_dir.name + ".plan.json").unlink(missing_ok=True)
+            run_dir.with_name(run_dir.name + ".prefix.json").unlink(missing_ok=True)
     return 0
 
 
