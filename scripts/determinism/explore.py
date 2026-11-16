@@ -28,6 +28,7 @@ Example:
 import argparse
 import array
 import json
+import math
 import pathlib
 import random
 import re
@@ -208,6 +209,69 @@ def mutate(parent, rng, args):
     return child
 
 
+# What a branch can change at its branch point besides its salt (see
+# conductor.py branch_text()): timing only, no faults.
+BRANCH_OPS = ["salt", "stall", "slow", "chaos"]
+
+
+class OpStats:
+    """How productive each kind of branch change has been: new coverage
+    (edges, and rare hit-count buckets) per real second of the branches
+    that used it.  Kinds are drawn in proportion, with a floor so none
+    starves -- the profile that guides what the snapshots explore."""
+
+    FLOOR = 0.1
+
+    def __init__(self, path):
+        self.path = path
+        self.stats = json.loads(path.read_text()) if path.exists() else {}
+        for op in BRANCH_OPS:
+            self.stats.setdefault(op, {"tries": 0, "gain": 0, "seconds": 0.0})
+
+    def rate(self, op):
+        st = self.stats[op]
+        # Optimistic before it has been tried: one gain in a minute.
+        return (st["gain"] + 1) / (st["seconds"] + 60)
+
+    def pick(self, rng):
+        rates = {op: self.rate(op) for op in BRANCH_OPS}
+        total = sum(rates.values())
+        weights = [self.FLOOR / len(BRANCH_OPS) + (1 - self.FLOOR) * rates[op] / total for op in BRANCH_OPS]
+        return rng.choices(BRANCH_OPS, weights=weights)[0]
+
+    def record(self, ops, gain, seconds):
+        for op in ops:
+            st = self.stats[op]
+            st["tries"] += 1
+            st["gain"] += gain
+            st["seconds"] += seconds
+        self.path.write_text(json.dumps(self.stats, indent=1))
+
+
+def branch_recipe(cfg, ops, rng):
+    """A recipe for one branch (see conductor.py branch_text()) of a run of
+    cfg: one or two changes, of the kinds the stats favour."""
+    recipe = {}
+    used = []
+    for _ in range(rng.choice([1, 1, 2])):
+        op = ops.pick(rng)
+        used.append(op)
+        node = rng.randrange(cfg["nodes"])
+        if op == "stall":
+            # A long pause of a whole node (a GC-like or VM hiccup): 0.2 .. 10s.
+            ms = round(math.exp(rng.uniform(math.log(200), math.log(10_000))))
+            recipe.setdefault("stall", []).append([node, ms])
+        elif op == "slow":
+            # Its network slow for 0.5 .. 10s, each message 20 .. 2000ms late.
+            ms = round(math.exp(rng.uniform(math.log(500), math.log(10_000))))
+            delay = round(math.exp(rng.uniform(math.log(20), math.log(2_000))))
+            recipe.setdefault("slow", []).append([node, ms, delay])
+        elif op == "chaos":
+            recipe["chaos"] = rng.choice([c for c in (0, 0.25, 0.5, 1) if c != cfg["chaos"]])
+    # "salt" only: a new salt and nothing else.
+    return recipe, sorted(set(used))
+
+
 # Bugs already known (signature in a server log, verdict): a run that hits
 # one is labelled known:<issue>, not reported as new.
 KNOWN_BUGS = [
@@ -293,23 +357,29 @@ def main():
     virgin = Virgin(work / "virgin.bin", args.scylla)
     corpus_file = work / "corpus.jsonl"
     corpus = [json.loads(line) for line in corpus_file.read_text().splitlines()] if corpus_file.exists() else []
+    ops = OpStats(work / "ops.json")
     for n in range(args.runs):
         branching = None
+        plan = None
         if args.guided and corpus and rng.random() < 0.6:
             parent = pick_parent(corpus, virgin, rng)
             r = rng.random()
             if r < args.branch_share and parent.get("client_seconds"):
                 # The parent's run again, branched (CRIU) at a point of its
                 # workload into several continuations: they share its prefix.
-                cfg = {k: v for k, v in parent.items() if k not in ("decisions", "covers", "branch_at_ms", "branch_salt")}
+                cfg = {k: v for k, v in parent.items()
+                       if k not in ("decisions", "covers", "branch_at_ms", "branch_salt", "recipe", "ops")}
                 cfg["parent"] = parent["seed"]
                 branching = 60_000 + rng.randrange(cfg["client_seconds"] * 1000)
+                # Branch 0 goes on as the run did; each other one changes
+                # something at the branch point.
+                plan = [({}, [])] + [branch_recipe(cfg, ops, rng) for _ in range(args.branches_per_run)]
             elif parent.get("decisions") and r < 0.75:
                 # AFL-style decision flips.
                 cfg = mutate_decisions(parent, rng)
             else:
                 cfg = mutate(parent, rng, args)
-            for k in ("branch_at_ms", "branch_salt"):
+            for k in ("branch_at_ms", "branch_salt", "recipe", "ops"):
                 cfg.pop(k, None)
         else:
             cfg = random_config(rng, args)
@@ -347,7 +417,10 @@ def main():
         for o in cfg.get("overrides", []):
             cmd += ["--override", o]
         if branching is not None:
-            cmd += ["--branch-at-ms", str(branching), "--branches", str(args.branches_per_run)]
+            plan_file = run_dir.with_name(run_dir.name + ".plan.json")
+            plan_file.write_text(json.dumps([r for r, _ in plan]))
+            cmd += ["--branch-at-ms", str(branching), "--branches", str(args.branches_per_run),
+                    "--branch-plan", str(plan_file)]
         t0 = time.monotonic()
         # The conductor's own output, to tell why when it fails.
         with open(run_dir.with_name(run_dir.name + ".conductor.log"), "w") as log:
@@ -360,12 +433,15 @@ def main():
             outcomes = [(int(d.name), d) for d in sorted(branches_dir.iterdir(), key=lambda d: int(d.name))]
         keep = False
         for salt, out_dir in outcomes:
-            ocfg = dict(cfg, branch_at_ms=branching, branch_salt=salt) if salt is not None else cfg
+            ocfg = dict(cfg, branch_at_ms=branching, branch_salt=salt, recipe=plan[salt][0], ops=plan[salt][1]) \
+                if salt is not None else cfg
             verdict, manifest = classify(out_dir, ocfg)
             edges = run_coverage(out_dir)
             if not edges and args.guided and n == 0:
                 print("no edge coverage: the build was not configured with --sim-coverage; runs are random")
             new_edges, rare_buckets = virgin.merge(edges)
+            if salt:
+                ops.record(plan[salt][1] or ["salt"], len(new_edges) + rare_buckets, elapsed / len(outcomes))
             if new_edges or rare_buckets:
                 # A sample of the edges it reached first, to tell later how
                 # rare they still are.
@@ -396,7 +472,7 @@ def main():
                     keep = True
             with open(results, "a") as f:
                 f.write(json.dumps(entry) + "\n")
-            label = f" branch {salt}@{branching}ms" if salt is not None else ""
+            label = f" branch {salt}@{branching}ms {json.dumps(plan[salt][0])}" if salt is not None else ""
             print(f"[{n + 1}/{args.runs}]{label} {verdict} seed={cfg['seed']} nodes={cfg['nodes']} chaos={cfg['chaos']}"
                   f" {cfg['workload']}/{cfg.get('consistency', 'quorum')}"
                   f"{' decommission' if 'decommission_at' in cfg else ''}{' join' if 'joiners' in cfg else ''}"
@@ -406,6 +482,7 @@ def main():
             for d in (run_dir, run_dir.with_name(run_dir.name + ".snap"), branches_dir):
                 shutil.rmtree(d, ignore_errors=True)
             run_dir.with_name(run_dir.name + ".conductor.log").unlink(missing_ok=True)
+            run_dir.with_name(run_dir.name + ".plan.json").unlink(missing_ok=True)
     return 0
 
 

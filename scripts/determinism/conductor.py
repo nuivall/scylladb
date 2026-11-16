@@ -268,13 +268,38 @@ def kill_descendants():
             pass
 
 
+def branch_text(salt, recipe):
+    """The branch file of a branch (see maybe_branch() in
+    seastar/src/core/sim.cc): its salt, and what else its recipe changes
+    from the branch point on -- {"chaos": X, "stall": [[node, ms], ...],
+    "slow": [[node, ms, delay_ms], ...]}."""
+    lines = [f"salt {salt}"]
+    if recipe.get("chaos") is not None:
+        lines.append(f"chaos {recipe['chaos']!r}")
+    lines += [f"stall {n} {ms!r}" for n, ms in recipe.get("stall", [])]
+    lines += [f"slow {n} {ms!r} {d!r}" for n, ms, d in recipe.get("slow", [])]
+    return "\n".join(lines) + "\n"
+
+
+def write_branch_file(path, salt, recipe):
+    # Whole or not at all: a node waiting at the branch point polls it.
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(branch_text(salt, recipe))
+    tmp.rename(path)
+
+
 def run_branches(args, run_dir, nodes, write_input, manifest):
     """Runs the cluster up to the branch point (--branch-at-ms), checkpoints
     every node there with CRIU, and runs the continuation once per salt
     (0 .. --branches), each restored from the checkpoint.  Each is the run seastar's
     SEASTAR_SIM_BRANCH_* settings define (see maybe_branch() in
     seastar/src/core/sim.cc), so `--replay RUN --branch B` replays branch B
-    from scratch, and the checkpoint only saves the prefix's time."""
+    from scratch, and the checkpoint only saves the prefix's time.  Branch
+    i's recipe (see branch_text()) is entry i of --branch-plan, if any."""
+    plan = json.loads(pathlib.Path(args.branch_plan).read_text()) if args.branch_plan else []
+
+    def recipe(salt):
+        return plan[salt] if salt < len(plan) else {}
     branch_file = run_dir / "branch"
     frozen = run_dir / "branch.frozen"
     snap = run_dir.with_name(run_dir.name + ".snap")
@@ -306,9 +331,10 @@ def run_branches(args, run_dir, nodes, write_input, manifest):
         # `--replay RUN --branch 0` replays it.
         print("a node exited before the branch point; only branch 0")
         t0 = time.monotonic()
-        branch_file.write_text("salt 0\n")
+        write_branch_file(branch_file, 0, recipe(0))
         codes, failed = cluster.wait(args.timeout)
-        result = {"salt": 0, "exit": codes, "failed": failed, "seconds": round(time.monotonic() - t0, 1)}
+        result = {"salt": 0, "recipe": recipe(0), "exit": codes, "failed": failed,
+                  "seconds": round(time.monotonic() - t0, 1)}
         copy_tree(run_dir, out / "0")
         (out / "0" / "cluster.json").write_text(json.dumps(
             dict(manifest, exit=codes, failed=failed, branch_at_ms=args.branch_at_ms, branch_salt=0), indent=2))
@@ -326,7 +352,7 @@ def run_branches(args, run_dir, nodes, write_input, manifest):
         subprocess.run(CRIU + ["dump", "-t", str(pid), "-D", str(d), "-o", "dump.log"], check=True)
     for p in cluster.procs:
         p.wait()
-    copy_tree(run_dir, snap / "files", skip={"branch.frozen"})
+    copy_tree(run_dir, snap / "files", skip={"branch.frozen", "branch.tmp"})
     print(f"checkpoint at {args.branch_at_ms}ms: {time.monotonic() - t0:.1f}s", flush=True)
     results = []
     for salt in range(args.branches + 1):
@@ -334,14 +360,14 @@ def run_branches(args, run_dir, nodes, write_input, manifest):
         # Back to the checkpoint: its files, then its processes.
         shutil.rmtree(run_dir)
         copy_tree(snap / "files", run_dir)
-        branch_file.write_text(f"salt {salt}\n")
+        write_branch_file(branch_file, salt, recipe(salt))
         restores = [subprocess.Popen(CRIU + ["restore", "-d", "-D", str(snap / f"node-{i}"), "-o", f"restore-{salt}.log"])
                     for i in range(len(nodes))]
         if any(r.wait() for r in restores):
             raise RuntimeError(f"criu restore failed (see {snap}/node-*/restore-{salt}.log)")
         cluster = Cluster(run_dir, nodes, write_input, args.ends_cluster, extra_env=env, restored=pids)
         codes, failed = cluster.wait(args.timeout)
-        results.append({"salt": salt, "exit": codes, "failed": failed, "seconds": round(time.monotonic() - t0, 1)})
+        results.append({"salt": salt, "recipe": recipe(salt), "exit": codes, "failed": failed, "seconds": round(time.monotonic() - t0, 1)})
         print(f"branch {salt}: exit {codes}, {results[-1]['seconds']}s", flush=True)
         copy_tree(run_dir, out / str(salt))
         # The branch's own record, as a run's (for tools that classify runs).
@@ -396,7 +422,7 @@ def replay(args):
             (run_dir / f).write_bytes((orig / f).read_bytes())
 
         if args.branch is not None:
-            (run_dir / "branch").write_text(f"salt {args.branch}\n")
+            write_branch_file(run_dir / "branch", args.branch, expected.get("recipe", {}))
         source = orig.with_name(orig.name.removesuffix(".orig") + ".branches") / str(args.branch) \
             if args.branch is not None else orig
 
@@ -473,6 +499,9 @@ def main():
                         help="with --branches: checkpoint the whole cluster (CRIU) at this virtual time and run"
                              " the continuation once per branch salt")
     parser.add_argument("--branches", type=int, default=0, help="branches besides the original (salt 0)")
+    parser.add_argument("--branch-plan", metavar="JSON_FILE",
+                        help="with --branches: a list of recipes, one per branch (see branch_text()), of what each"
+                             " changes at the branch point besides its salt")
     parser.add_argument("--branch", type=int, default=None, help="with --replay: replay this branch from scratch")
     parser.add_argument("--override", action="append", default=[], metavar="NODE:SHARD:STREAM:INDEX:VALUE",
                         help="override one decision of a node (VALUE in hex), as a fuzzer"
