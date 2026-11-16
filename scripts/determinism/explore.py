@@ -26,6 +26,7 @@ Example:
 """
 
 import argparse
+import concurrent.futures
 import array
 import json
 import math
@@ -412,6 +413,7 @@ def main():
     parser.add_argument("--branches-per-run", type=int, default=4)
     parser.add_argument("--keep-errors", type=int, default=3,
                         help="keep this many passing runs whose client saw request errors, to check what caused them")
+    parser.add_argument("--jobs", type=int, default=1, help="clusters to run at once")
     parser.add_argument("--replay-all", action="store_true",
                         help="replay every run and branch (not only failures), to measure reproducibility")
     args = parser.parse_args()
@@ -426,7 +428,10 @@ def main():
     corpus = [json.loads(line) for line in corpus_file.read_text().splitlines()] if corpus_file.exists() else []
     ops = OpStats(work / "ops.json")
     kept_errors = 0
-    for n in range(args.runs):
+
+    def make_job(n):
+        """The next configuration to run (draws from rng, reads the corpus:
+        main thread only)."""
         branching = None
         plan = None
         if args.guided and corpus and rng.random() < 0.6:
@@ -506,17 +511,23 @@ def main():
                 prefix_file = run_dir.with_name(run_dir.name + ".prefix.json")
                 prefix_file.write_text(json.dumps(cfg["prefix"]))
                 cmd += ["--branch-prefix", str(prefix_file)]
+        return dict(n=n, cfg=cfg, branching=branching, plan=plan, run_dir=run_dir, cmd=cmd)
+
+    def run_job(job):
+        """Runs the cluster and judges each outcome -- everything that only
+        reads its own run directory (a worker thread)."""
+        cfg, branching, plan, run_dir, cmd = job["cfg"], job["branching"], job["plan"], job["run_dir"], job["cmd"]
         t0 = time.monotonic()
         # The conductor's own output, to tell why when it fails.
         with open(run_dir.with_name(run_dir.name + ".conductor.log"), "w") as log:
             subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT)
-        elapsed = time.monotonic() - t0
+        job["elapsed"] = time.monotonic() - t0
         # The outcomes to judge: the run, or each of its branches.
         branches_dir = run_dir.with_name(run_dir.name + ".branches")
         outcomes = [(None, run_dir)]
         if branching is not None and branches_dir.exists():
             outcomes = [(int(d.name), d) for d in sorted(branches_dir.iterdir(), key=lambda d: int(d.name))]
-        keep = False
+        judged = []
         for salt, out_dir in outcomes:
             ocfg = dict(cfg, branch_at_ms=branching, branch_salt=salt, recipe=plan[salt][0], ops=plan[salt][1],
                         chain=cfg["prefix"] + [{"at_ms": branching, "salt": salt, "recipe": plan[salt][0]}]) \
@@ -524,6 +535,36 @@ def main():
             ocfg.pop("prefix", None)
             verdict, manifest = classify(out_dir, ocfg)
             edges = run_coverage(out_dir)
+            client_out = out_dir / f"node-{len(manifest.get('exit') or [])- 1}" / "output.txt"
+            stats = client_stats(client_out.read_text(errors="replace")) if client_out.exists() else {}
+            o = dict(salt=salt, out_dir=out_dir, ocfg=ocfg, verdict=verdict, manifest=manifest, edges=edges, stats=stats,
+                     decisions=decision_counts(out_dir))
+            finding = verdict != "ok" and not verdict.startswith("known:")
+            if finding or args.replay_all:
+                replay_cmd = [sys.executable, str(HERE / "conductor.py"), "--replay", str(run_dir),
+                              "--timeout", str(args.timeout)]
+                if salt is not None:
+                    replay_cmd += ["--branch", str(salt)]
+                rp = subprocess.run(replay_cmd, capture_output=True, text=True)
+                o["replay"] = rp.stdout.strip().splitlines()[-1] if rp.stdout.strip() else rp.stderr.strip()[-200:]
+                replay_dir = run_dir.with_name(run_dir.name + (f".replay-branch{salt}" if salt is not None else ".replay"))
+                if o["replay"] == "REPRODUCED":
+                    # Gigabytes per run: keep only replays that diverged.
+                    shutil.rmtree(replay_dir, ignore_errors=True)
+            judged.append(o)
+        job["outcomes"] = judged
+        return job
+
+    def feedback(job):
+        """Merges a finished job's outcomes into the coverage map, the
+        corpus, the op stats and the results (main thread only)."""
+        nonlocal kept_errors
+        n, cfg, branching, plan, run_dir, cmd = (job[k] for k in ("n", "cfg", "branching", "plan", "run_dir", "cmd"))
+        elapsed, outcomes = job["elapsed"], job["outcomes"]
+        branches_dir = run_dir.with_name(run_dir.name + ".branches")
+        keep = False
+        for o in outcomes:
+            salt, ocfg, verdict, manifest, edges, stats = (o[k] for k in ("salt", "ocfg", "verdict", "manifest", "edges", "stats"))
             if not edges and args.guided and n == 0:
                 print("no edge coverage: the build was not configured with --sim-coverage; runs are random")
             new_edges, rare_buckets = virgin.merge(edges)
@@ -533,12 +574,10 @@ def main():
                 # A sample of the edges it reached first, to tell later how
                 # rare they still are.
                 covers = new_edges[:: max(1, len(new_edges) // 64)][:64]
-                entry_cfg = dict(ocfg, decisions=decision_counts(out_dir), covers=covers)
+                entry_cfg = dict(ocfg, decisions=o["decisions"], covers=covers)
                 corpus.append(entry_cfg)
                 with open(corpus_file, "a") as f:
                     f.write(json.dumps(entry_cfg) + "\n")
-            client_out = out_dir / f"node-{len(manifest.get('exit') or [])- 1}" / "output.txt"
-            stats = client_stats(client_out.read_text(errors="replace")) if client_out.exists() else {}
             if verdict == "ok" and stats.get("errors") and kept_errors < args.keep_errors:
                 kept_errors += 1
                 keep = True
@@ -547,20 +586,11 @@ def main():
                          edges=len(edges),
                          new_edges=len(new_edges), rare_buckets=rare_buckets,
                          seconds=round(elapsed / len(outcomes), 1), run_dir=str(run_dir))
-            finding = verdict != "ok" and not verdict.startswith("known:")
-            if finding or args.replay_all:
-                keep = keep or finding
-                replay_cmd = [sys.executable, str(HERE / "conductor.py"), "--replay", str(run_dir),
-                              "--timeout", str(args.timeout)]
-                if salt is not None:
-                    replay_cmd += ["--branch", str(salt)]
-                rp = subprocess.run(replay_cmd, capture_output=True, text=True)
-                entry["replay"] = rp.stdout.strip().splitlines()[-1] if rp.stdout.strip() else rp.stderr.strip()[-200:]
-                replay_dir = run_dir.with_name(run_dir.name + (f".replay-branch{salt}" if salt is not None else ".replay"))
-                if entry["replay"] == "REPRODUCED":
-                    # Gigabytes per run: keep only replays that diverged.
-                    shutil.rmtree(replay_dir, ignore_errors=True)
-                else:
+            if verdict != "ok" and not verdict.startswith("known:"):
+                keep = True
+            if "replay" in o:
+                entry["replay"] = o["replay"]
+                if o["replay"] != "REPRODUCED":
                     keep = True
             with open(results, "a") as f:
                 f.write(json.dumps(entry) + "\n")
@@ -568,6 +598,7 @@ def main():
                 if salt is not None else ""
             print(f"[{n + 1}/{args.runs}]{label} {verdict} ops={stats.get('ops')} errors={stats.get('errors')} seed={cfg['seed']} nodes={cfg['nodes']} chaos={cfg['chaos']}"
                   f" {cfg['workload']}/{cfg.get('consistency', 'quorum')}"
+                  f"{' smp2' if cfg.get('smp', 1) > 1 else ''}"
                   f"{' decommission' if 'decommission_at' in cfg else ''}{' join' if 'joiners' in cfg else ''}"
                   f" edges={len(edges)} new={len(new_edges)}+{rare_buckets}"
                   f" {elapsed / len(outcomes):.0f}s {entry.get('replay', '')}", flush=True)
@@ -577,6 +608,21 @@ def main():
             run_dir.with_name(run_dir.name + ".conductor.log").unlink(missing_ok=True)
             run_dir.with_name(run_dir.name + ".plan.json").unlink(missing_ok=True)
             run_dir.with_name(run_dir.name + ".prefix.json").unlink(missing_ok=True)
+
+    # Several clusters at once (each runs on about one core); the feedback
+    # is merged as each finishes, so later jobs are drawn from a fresher
+    # corpus.  With --jobs > 1 the sequence of configurations depends on
+    # completion order (each run still replays from its own directory).
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        pending = set()
+        n = 0
+        while n < args.runs or pending:
+            while n < args.runs and len(pending) < args.jobs:
+                pending.add(pool.submit(run_job, make_job(n)))
+                n += 1
+            done, pending = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+            for f in done:
+                feedback(f.result())
     return 0
 
 
