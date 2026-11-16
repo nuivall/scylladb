@@ -1254,10 +1254,19 @@ class mixed_workload {
     // Errors by kind (the message without its digits), to tell what failed.
     std::map<std::string, uint64_t> _error_kinds;
 
+    // Statements re-prepared after the server dropped them (on schema
+    // changes), as a driver does: not errors.
+    uint64_t _reprepares = 0;
+
     void note_error(const char* what, std::exception_ptr ep) {
+        auto msg = fmt::format("{}: {}", what, ep);
+        if (msg.find("No prepared statement with ID") != std::string::npos) {
+            ++_reprepares;
+            return;
+        }
         ++_errors;
         std::string kind;
-        for (char c : fmt::format("{}: {}", what, ep)) {
+        for (char c : msg) {
             if (!std::isdigit(static_cast<unsigned char>(c))) {
                 kind += c;
             }
@@ -1337,7 +1346,7 @@ private:
             co_await k.c->prepare_statements(_cfg.tables);
             k.read = co_await k.c->prepare_query("SELECT c0 FROM ks.cf0 WHERE pk = ?");
             k.del = co_await k.c->prepare_query(_lwt ? "UPDATE ks.cf0 SET c0 = null WHERE pk = ? IF EXISTS"
-                    : _plain ? "DELETE FROM ks.cf0 USING TIMESTAMP ? WHERE pk = ?" : "DELETE FROM ks.cf0 WHERE pk = ?");
+                    : "DELETE FROM ks.cf0 WHERE pk = ?");
             if (_weights[scan]) {
                 k.scan = co_await k.c->prepare_query("SELECT pk, c0 FROM ks.cf0 WHERE token(pk) >= ? LIMIT ?");
             }
@@ -1469,7 +1478,10 @@ private:
                     break;
                 }
             } else if (_plain) {
-                co_await k.c->execute_prepared_values(k.del, {make_key(*client_ts(v)), make_key(idx)});
+                // The timestamp as the plain writes pass theirs (the protocol's
+                // default timestamp): USING TIMESTAMP that far ahead is rejected
+                // (restrict_future_timestamp).
+                co_await k.c->execute_prepared_values(k.del, {make_key(idx)}, std::nullopt, client_ts(v));
             } else {
                 co_await k.c->execute_prepared_values(k.del, {make_key(idx)});
             }
@@ -1611,6 +1623,7 @@ private:
                 " counter reads {}, schema changes {}; {} errors\n", _workers, _done[write], _done[read], _done[del],
                 _done[batch], _done[scan], _done[counter_write], _done[counter_read], _done[schema], _errors);
         fmt::print("Register: {} writes acknowledged, {} reads checked during the workload\n", _acks, _checks);
+        fmt::print("Re-prepared: {} times\n", _reprepares);
         for (auto& [kind, n] : _error_kinds) {
             fmt::print("Errors: {} x {}\n", n, kind);
         }
