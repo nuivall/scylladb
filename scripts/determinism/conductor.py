@@ -134,13 +134,16 @@ class Cluster:
                 rc = p.poll()
                 if rc is not None:
                     codes[i] = rc
-                    # A node that exits, even with an error (e.g. a server
-                    # that cannot start on a failing disk), gives up its
+                    # A node that exits, even with an error, gives up its
                     # place in the simulation, and the others go on.  One
-                    # killed by a signal (an abort, a crash) does not: the
-                    # others would wait for it forever.  Nor does the node
-                    # that ends the cluster stop the others when it fails.
-                    if failed is None and ((rc < 0 and not self.released(i)) or (rc != 0 and i == self.ends_cluster)):
+                    # killed by a signal (an abort, a crash) ends the run:
+                    # nothing kills nodes on purpose (no faults), so it is
+                    # a finding -- even when the abort released the node's
+                    # place first (on_internal_error does), after which the
+                    # others would go on for as long as the timeout allows.
+                    # Nor does the node that ends the cluster stop the
+                    # others when it fails.
+                    if failed is None and (rc < 0 or (rc != 0 and i == self.ends_cluster)):
                         failed = i
                         self.kill()
             if stop and failed is None:

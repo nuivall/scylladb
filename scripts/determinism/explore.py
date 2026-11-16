@@ -295,6 +295,7 @@ def branch_recipe(cfg, ops, rng):
 # one is labelled known:<issue>, not reported as new.
 KNOWN_BUGS = [
     (re.compile(r"sc_state_machine - couldn't find schema for table"), "known:sc-schema-version (SCYLLADB-6021, PR 32912)"),
+    (re.compile(r"unexpected transition stage (repair|end_repair) of a strongly"), "known:sc-tablet-repair (SCYLLADB-4854)"),
 ]
 # Stale reads of counters on tablets with more replicas than racks (rack
 # counter ids, replica/table.cc): see findings, not reported upstream yet.

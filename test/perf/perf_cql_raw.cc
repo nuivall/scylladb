@@ -884,7 +884,7 @@ static void wait_for_compactions(const raw_cql_test_config& cfg) {
 
 // Sends an HTTP request to the REST API of a node; returns the status code
 // and the body.
-static future<std::pair<int, sstring>> rest_call(std::string_view host, std::string_view method, std::string_view path) {
+static future<std::pair<int, sstring>> rest_call(sstring host, sstring method, sstring path) {
     auto cs = co_await connect(socket_address{net::inet_address{sstring(host)}, 10000});
     auto in = cs.input();
     auto out = cs.output();
@@ -1710,6 +1710,33 @@ private:
         }
     }
 
+    // One maintenance operation (0: flush, 1: major compaction, 2: repair);
+    // the final status code and body.  Static: it may outlive the workload.
+    static future<std::pair<int, sstring>> maintenance_op(sstring host, unsigned o, bool tablets) {
+        if (o == 0) {
+            co_return co_await rest_call(host, "POST", "/storage_service/keyspace_flush/ks");
+        }
+        if (o == 1) {
+            co_return co_await rest_call(host, "POST", "/storage_service/keyspace_compaction/ks");
+        }
+        if (tablets) {
+            co_return co_await rest_call(host, "POST",
+                    "/storage_service/tablets/repair?ks=ks&table=cf0&tokens=all&await_completion=true");
+        }
+        auto [code, body] = co_await rest_call(host, "POST", "/storage_service/repair_async/ks");
+        if (code != 200) {
+            co_return std::pair(code, body);
+        }
+        auto id = body;
+        boost::algorithm::trim(id);
+        // Waits up to 60 s per poll.
+        do {
+            std::tie(code, body) = co_await rest_call(host, "GET",
+                    seastar::format("/storage_service/repair_status/?id={}&timeout=60", id));
+        } while (code == 200 && body.find("RUNNING") != sstring::npos);
+        co_return std::pair(code == 200 && body.find("SUCCESSFUL") == sstring::npos ? 0 : code, body);
+    }
+
     // Maintenance under traffic, as an operator would run it: every 2 to 10
     // virtual seconds a flush, a major compaction or a repair of the
     // keyspace on a random server.  An operation that fails (e.g. a repair
@@ -1727,34 +1754,20 @@ private:
             if (std::chrono::steady_clock::now() >= _deadline) {
                 break;
             }
-            auto& host = hosts[tests::random::get_int<size_t>(hosts.size() - 1)];
-            auto o = tests::random::get_int<unsigned>(2);
+            sstring host = hosts[tests::random::get_int<size_t>(hosts.size() - 1)];
+            // No repair of strongly consistent tablets: it aborts the
+            // replicas (on_internal_error "unexpected transition stage
+            // repair of a strongly consistent tablet"), found here.
+            auto o = tests::random::get_int<unsigned>(_strong ? 1 : 2);
             std::exception_ptr ep;
             int code = 0;
             sstring body;
             try {
-                if (o == 0) {
-                    std::tie(code, body) = co_await rest_call(host, "POST", "/storage_service/keyspace_flush/ks");
-                } else if (o == 1) {
-                    std::tie(code, body) = co_await rest_call(host, "POST", "/storage_service/keyspace_compaction/ks");
-                } else if (tablets) {
-                    std::tie(code, body) = co_await rest_call(host, "POST",
-                            "/storage_service/tablets/repair?ks=ks&table=cf0&tokens=all&await_completion=true");
-                } else {
-                    std::tie(code, body) = co_await rest_call(host, "POST", "/storage_service/repair_async/ks");
-                    if (code == 200) {
-                        auto id = body;
-                        boost::algorithm::trim(id);
-                        // Waits up to 60 s per poll.
-                        do {
-                            std::tie(code, body) = co_await rest_call(host, "GET",
-                                    seastar::format("/storage_service/repair_status/?id={}&timeout=60", id));
-                        } while (code == 200 && body.find("RUNNING") != sstring::npos);
-                        if (code == 200 && body.find("SUCCESSFUL") == sstring::npos) {
-                            code = 0;
-                        }
-                    }
-                }
+                // A server that stalls or leaves must not hold up the end
+                // of the workload: give up waiting (the request goes on).
+                auto limit = std::min(std::chrono::steady_clock::now() + std::chrono::seconds(300),
+                        _deadline + std::chrono::seconds(30));
+                std::tie(code, body) = co_await with_timeout(limit, maintenance_op(host, o, tablets));
             } catch (...) {
                 ep = std::current_exception();
             }
