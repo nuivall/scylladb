@@ -6,7 +6,9 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 
+#include <cctype>
 #include <cstdlib>
+#include <map>
 #include <limits>
 #include <memory>
 #include <seastar/core/app-template.hh>
@@ -1243,10 +1245,26 @@ class mixed_workload {
     std::chrono::steady_clock::time_point _deadline;
     // Operation weights, in the order of op.
     enum op { write, read, del, batch, scan, counter_write, counter_read, schema, op_count };
+    static constexpr const char* op_names[op_count] = {"write", "read", "delete", "batch", "scan", "counter_write",
+            "counter_read", "schema"};
     // Per mille: schema changes are rare.
     std::array<unsigned, op_count> _weights = {350, 300, 50, 80, 70, 60, 40, 1};
     std::array<uint64_t, op_count> _done{};
     uint64_t _errors = 0;
+    // Errors by kind (the message without its digits), to tell what failed.
+    std::map<std::string, uint64_t> _error_kinds;
+
+    void note_error(const char* what, std::exception_ptr ep) {
+        ++_errors;
+        std::string kind;
+        for (char c : fmt::format("{}: {}", what, ep)) {
+            if (!std::isdigit(static_cast<unsigned char>(c))) {
+                kind += c;
+            }
+        }
+        kind.resize(std::min<size_t>(kind.size(), 200));
+        ++_error_kinds[kind];
+    }
     uint64_t _acks = 0;
     uint64_t _checks = 0;
 
@@ -1274,7 +1292,7 @@ public:
         , _keys(cfg.partitions)
         , _counters(64) {
         if (!cfg.mix.empty()) {
-            static const char* names[] = {"write", "read", "delete", "batch", "scan", "counter_write", "counter_read", "schema"};
+            auto& names = op_names;
             std::vector<std::string> items;
             boost::split(items, cfg.mix, boost::is_any_of(","));
             for (auto& item : items) {
@@ -1552,14 +1570,14 @@ private:
         std::optional<conn> k;
         while (std::chrono::steady_clock::now() < _deadline) {
             if (!k) {
-                bool failed = false;
+                std::exception_ptr failed;
                 try {
                     k = co_await connect_one();
                 } catch (...) {
-                    failed = true;
+                    failed = std::current_exception();
                 }
                 if (failed) {
-                    ++_errors;
+                    note_error("connect", failed);
                     co_await sleep(std::chrono::milliseconds(50 + tests::random::get_int<unsigned>(50)));
                     continue;
                 }
@@ -1574,7 +1592,7 @@ private:
             }
             if (ep) {
                 // The connection may be broken: start over on another one.
-                ++_errors;
+                note_error(op_names[o], ep);
                 co_await k->c->stop();
                 k.reset();
                 co_await sleep(std::chrono::milliseconds(20 + tests::random::get_int<unsigned>(80)));
@@ -1593,6 +1611,9 @@ private:
                 " counter reads {}, schema changes {}; {} errors\n", _workers, _done[write], _done[read], _done[del],
                 _done[batch], _done[scan], _done[counter_write], _done[counter_read], _done[schema], _errors);
         fmt::print("Register: {} writes acknowledged, {} reads checked during the workload\n", _acks, _checks);
+        for (auto& [kind, n] : _error_kinds) {
+            fmt::print("Errors: {} x {}\n", n, kind);
+        }
     }
 
     // Reads every register and counter at the end.

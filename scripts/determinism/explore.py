@@ -295,6 +295,7 @@ PER_SECOND = re.compile(r"^([\d.]+) tps \(.*?(\d+) errors\)", re.M)
 MIXED = re.compile(r"^Mixed: .*?writes (\d+), reads (\d+), deletes (\d+), batches (\d+), scans (\d+), counter writes (\d+),"
                    r" counter reads (\d+), schema changes (\d+); (\d+) errors", re.M)
 REGISTER = re.compile(r"^Register: (\d+) writes acknowledged, (\d+) reads checked", re.M)
+ERROR_KINDS = re.compile(r"^Errors: (\d+) x (.*)$", re.M)
 
 
 def client_stats(text):
@@ -311,6 +312,8 @@ def client_stats(text):
         st["errors"] = sum(int(e) for _, e in lines)
     if (m := REGISTER.search(text)):
         st["acks"], st["checks"] = int(m.group(1)), int(m.group(2))
+    if (kinds := ERROR_KINDS.findall(text)):
+        st["error_kinds"] = {k: int(n) for n, k in kinds}
     return st
 
 
