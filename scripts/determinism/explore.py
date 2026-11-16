@@ -63,6 +63,11 @@ def random_config(rng, args):
         if rng.random() < 0.3:
             cfg["joiners"] = rng.choice([1, 1, 2])
             cfg["join_at"] = rng.choice([5, 15, 30])
+    if cfg["workload"] == "mixed":
+        # Flushes, compactions and repairs under traffic; every register
+        # read again and again throughout.
+        cfg["maintenance"] = rng.random() < 0.7
+        cfg["sweep"] = rng.random() < 0.7
     cfg["tablets"] = rng.random() < 0.5
     # One rack (all replicas share it), or one rack per node of the first three.
     cfg["racks"] = rng.choice([1, 1, 3])
@@ -301,6 +306,8 @@ MIXED = re.compile(r"^Mixed: .*?writes (\d+), reads (\d+), deletes (\d+), batche
                    r" counter reads (\d+), schema changes (\d+); (\d+) errors", re.M)
 REGISTER = re.compile(r"^Register: (\d+) writes acknowledged, (\d+) reads checked", re.M)
 ERROR_KINDS = re.compile(r"^Errors: (\d+) x (.*)$", re.M)
+MAINTENANCE = re.compile(r"^Maintenance done: (\w+) (\d+), (\d+) failed$", re.M)
+SWEEPS = re.compile(r"^Sweeps: (\d+) ", re.M)
 
 
 def client_stats(text):
@@ -317,6 +324,10 @@ def client_stats(text):
         st["errors"] = sum(int(e) for _, e in lines)
     if (m := REGISTER.search(text)):
         st["acks"], st["checks"] = int(m.group(1)), int(m.group(2))
+    if (maint := MAINTENANCE.findall(text)):
+        st["maintenance"] = {name: [int(d), int(f)] for name, d, f in maint}
+    if (m := SWEEPS.search(text)):
+        st["sweeps"] = int(m.group(1))
     if (kinds := ERROR_KINDS.findall(text)):
         st["error_kinds"] = {k: int(n) for n, k in kinds}
     return st
@@ -335,6 +346,8 @@ def disrupted(cfg):
 # a higher ballot: a concurrent SERIAL read of the register, which runs a
 # Paxos round of its own) ends in this timeout, with no replica errors
 # (accept_proposal in service/storage_proxy.cc).  Contention, not a fault.
+SANITIZER = re.compile(r"ERROR: (AddressSanitizer|LeakSanitizer)|runtime error: ")
+SERVER_ERROR = re.compile(r"^ERROR ", re.M)
 LWT_CONTENTION = re.compile(r"write timeout due to uncertainty\. Replica errors: $")
 
 
@@ -363,6 +376,12 @@ def classify(run_dir, cfg=None):
         return "harness-error", manifest
     codes = manifest["exit"]
     client = (run_dir / f"node-{len(codes) - 1}" / "output.txt").read_text(errors="replace") if codes else ""
+    outputs = [(run_dir / f"node-{i}" / "output.txt") for i in range(len(codes))]
+    texts = [p.read_text(errors="replace") if p.exists() else "" for p in outputs]
+    if any(SANITIZER.search(t) for t in texts):
+        # Before the known bugs: a sanitizer report may come first and the
+        # abort it causes look like anything else.
+        return "sanitizer", manifest
     if (label := known_bug(run_dir, codes)):
         return label, manifest
     if "DATA LOSS" in client:
@@ -388,6 +407,10 @@ def classify(run_dir, cfg=None):
         return "server-exit", manifest
     if manifest.get("failed") is not None:
         return "failed", manifest
+    if any(SERVER_ERROR.search(t) for t in texts[:-1]):
+        # No faults are injected, and a server logs ERROR on nothing else in
+        # the runs so far.
+        return "server-error", manifest
     st = client_stats(client)
     if st["ops"] < 10 or st["errors"] > st["ops"]:
         # Passing says little: the client hardly got anything through.
@@ -498,6 +521,10 @@ def main():
             # more than one replica (rack-based counter ids, see
             # replica/table.cc); do not let it drown everything else.
             cmd += ["--client-mix", "counter_write=0,counter_read=0"]
+        if cfg["workload"] == "mixed" and cfg.get("maintenance"):
+            cmd += ["--maintenance"]
+        if cfg["workload"] == "mixed" and cfg.get("sweep"):
+            cmd += ["--sweep"]
         if "decommission_at" in cfg:
             cmd += ["--decommission-at", str(cfg["decommission_at"])]
         if "joiners" in cfg:

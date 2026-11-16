@@ -110,6 +110,10 @@ def main():
     parser.add_argument("--join-at", type=int, default=10)
     parser.add_argument("--decommission-at", type=int, default=None,
                         help="decommission the last of the --nodes servers this many seconds into the workload")
+    parser.add_argument("--maintenance", action="store_true",
+                        help="mixed workload: flush, major compaction or repair on a random server every 2 to 10 s")
+    parser.add_argument("--sweep", action="store_true",
+                        help="mixed workload: also read every register again and again during the workload")
     parser.add_argument("--no-client", action="store_true", help="only boot the cluster")
     parser.add_argument("--node-args", default="", help="extra arguments for every scylla node")
     args = parser.parse_args()
@@ -124,6 +128,13 @@ def main():
              f" --abort-on-lsa-bad-alloc 1 --abort-on-seastar-bad-alloc --abort-on-internal-error 1" \
              f" --abort-on-ebadf 1 --collectd 0 --max-task-backlog 1000"
     nodes = []
+    # Sanitizer builds (configure.py --mode=sanitize): as test.py runs them
+    # (test/__init__.py), but no core dumps (disk) and no leak check (the
+    # conductor stops servers with SIGKILL).  Ignored by other builds.  In
+    # the command line, so that a replay runs with the same.
+    top = HERE.parent.parent
+    san = (f"env ASAN_OPTIONS=disable_coredump=1:abort_on_error=1:detect_stack_use_after_return=1:detect_leaks=0"
+           f" UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:suppressions={top / 'ubsan-suppressions.supp'} ")
     experimental = ["strongly-consistent-tables"] if args.strong else []
     servers = args.nodes + args.joiners
     for i in range(servers):
@@ -136,8 +147,8 @@ def main():
             (run_dir / f"node-{i}" / "conf" / "cassandra-rackdc.properties").write_text(
                 f"dc=datacenter1\nrack=rack{i % args.racks}\n")
         # A joiner sleeps (in virtual time) until it is due to join.
-        delay = f"env SEASTAR_SIM_START_DELAY_MS={(args.client_delay + args.join_at) * 1000} " if i >= args.nodes else ""
-        nodes.append(f"{delay}{scylla} --options-file {conf} {common} {args.node_args}")
+        delay = f"SEASTAR_SIM_START_DELAY_MS={(args.client_delay + args.join_at) * 1000} " if i >= args.nodes else ""
+        nodes.append(f"{san}{delay}{scylla} --options-file {conf} {common} {args.node_args}")
     if not args.no_client:
         client_args = f"--workload {args.client_workload} {args.client_args}"
         if args.client_seconds:
@@ -148,6 +159,10 @@ def main():
             client_args += f" --mix {args.client_mix}"
         if args.lwt:
             client_args += " --lwt 1"
+        if args.maintenance:
+            client_args += " --maintenance 1"
+        if args.sweep:
+            client_args += " --sweep 1"
         if args.strong:
             client_args += " --keyspace-options \"AND tablets = {'initial': 4} AND consistency = 'global'\""
         elif args.tablets:
@@ -164,7 +179,7 @@ def main():
             client_args += " --connection-per-request 1"
         # Any server coordinates.
         client_args += " --coordinators " + ",".join(f"127.0.0.{i + 1}" for i in range(servers))
-        nodes.append(f"{scylla} perf-cql-raw --remote-host 127.0.0.1 --startup-delay {args.client_delay}"
+        nodes.append(f"{san}{scylla} perf-cql-raw --remote-host 127.0.0.1 --startup-delay {args.client_delay}"
                      f" {client_args} --smp {args.smp} -m 512M --overprovisioned")
     cmd = [sys.executable, str(HERE / "conductor.py"), "--run-dir", str(run_dir), "--chaos", str(args.chaos),
            "--timeout", str(args.timeout)]

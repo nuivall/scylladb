@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <map>
+#include <tuple>
 #include <limits>
 #include <memory>
 #include <seastar/core/app-template.hh>
@@ -108,6 +109,12 @@ struct raw_cql_test_config {
     // weights of its operations.
     unsigned workers = 0;
     std::string mix;
+    // Mixed workload: maintenance (flush, major compaction, repair) through
+    // the REST API of a random server every few seconds.
+    bool maintenance = false;
+    // Mixed workload: a fiber that keeps reading every register during the
+    // workload, checking each like any other read.
+    bool sweep = false;
 };
 
 } // namespace perf
@@ -875,6 +882,35 @@ static void wait_for_compactions(const raw_cql_test_config& cfg) {
     throw std::runtime_error("Timed out waiting for compactions to drain (endpoint did not return empty JSON array)");
 }
 
+// Sends an HTTP request to the REST API of a node; returns the status code
+// and the body.
+static future<std::pair<int, sstring>> rest_call(std::string_view host, std::string_view method, std::string_view path) {
+    auto cs = co_await connect(socket_address{net::inet_address{sstring(host)}, 10000});
+    auto in = cs.input();
+    auto out = cs.output();
+    std::exception_ptr ep;
+    sstring resp;
+    try {
+        co_await out.write(seastar::format("{} {} HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", method, path, host));
+        co_await out.flush();
+        while (auto buf = co_await in.read()) {
+            resp.append(buf.get(), buf.size());
+        }
+    } catch (...) {
+        ep = std::current_exception();
+    }
+    co_await out.close();
+    co_await in.close();
+    if (ep) {
+        std::rethrow_exception(ep);
+    }
+    // "HTTP/1.1 200 OK"
+    auto sp = resp.find(' ');
+    int code = sp == sstring::npos ? 0 : std::atoi(resp.c_str() + sp + 1);
+    auto body = resp.find("\r\n\r\n");
+    co_return std::pair(code, body == sstring::npos ? sstring() : resp.substr(body + 4));
+}
+
 // Sends an HTTP request to the REST API of a node and returns the status line.
 static future<sstring> rest_request(std::string_view host, std::string_view method, std::string_view path) {
     auto cs = co_await connect(socket_address{net::inet_address{sstring(host)}, 10000});
@@ -1276,6 +1312,9 @@ class mixed_workload {
     }
     uint64_t _acks = 0;
     uint64_t _checks = 0;
+    uint64_t _sweeps = 0;
+    // Maintenance operations done and failed, by name.
+    std::map<std::string, std::pair<uint64_t, uint64_t>> _maintenance;
 
     struct conn {
         std::unique_ptr<raw_cql_connection> c;
@@ -1327,7 +1366,14 @@ public:
         _workers = _cfg.workers ? _cfg.workers : 3 + tests::random::get_int<unsigned>(3);
         co_await setup();
         _deadline = std::chrono::steady_clock::now() + std::chrono::seconds(_cfg.duration_in_seconds);
-        co_await parallel_for_each(std::views::iota(0u, _workers), [this] (unsigned w) {
+        // The workers, then (by index) the sweeper and maintenance.
+        co_await parallel_for_each(std::views::iota(0u, _workers + 2), [this] (unsigned w) {
+            if (w == _workers) {
+                return _cfg.sweep ? sweeper() : make_ready_future<>();
+            }
+            if (w == _workers + 1) {
+                return _cfg.maintenance ? maintenance() : make_ready_future<>();
+            }
             return worker(w);
         });
         report();
@@ -1618,12 +1664,124 @@ private:
         }
     }
 
+    // Reads every register over and over while the workload runs: what any
+    // read checks, for every partition, again and again (flushes,
+    // compactions, repairs and topology changes happen in between).
+    future<> sweeper() {
+        std::optional<conn> k;
+        uint64_t next = 0;
+        while (std::chrono::steady_clock::now() < _deadline) {
+            if (!k) {
+                std::exception_ptr failed;
+                try {
+                    k = co_await connect_one();
+                } catch (...) {
+                    failed = std::current_exception();
+                }
+                if (failed) {
+                    note_error("connect", failed);
+                    co_await sleep(std::chrono::milliseconds(50 + tests::random::get_int<unsigned>(50)));
+                    continue;
+                }
+            }
+            std::exception_ptr ep;
+            try {
+                auto lo = _keys[next].acked;
+                auto obs = co_await read_key(*k, next);
+                check(next, obs, lo, _keys[next].attempted, "in a sweep");
+            } catch (...) {
+                ep = std::current_exception();
+            }
+            if (ep) {
+                note_error("sweep", ep);
+                co_await k->c->stop();
+                k.reset();
+                co_await sleep(std::chrono::milliseconds(20 + tests::random::get_int<unsigned>(80)));
+                continue;
+            }
+            if (++next == _keys.size()) {
+                next = 0;
+                ++_sweeps;
+            }
+            co_await sleep(std::chrono::microseconds(tests::random::get_int<unsigned>(1000)));
+        }
+        if (k) {
+            co_await k->c->stop();
+        }
+    }
+
+    // Maintenance under traffic, as an operator would run it: every 2 to 10
+    // virtual seconds a flush, a major compaction or a repair of the
+    // keyspace on a random server.  An operation that fails (e.g. a repair
+    // across a node that stalls) is reported, not an error of the workload:
+    // the oracles judge the data.
+    future<> maintenance() {
+        const bool tablets = _cfg.keyspace_options.find("tablets") != std::string::npos;
+        std::vector<std::string> hosts = _cfg.coordinators;
+        if (hosts.empty()) {
+            hosts.push_back(_cfg.remote_host);
+        }
+        static constexpr const char* names[] = {"flush", "compaction", "repair"};
+        while (true) {
+            co_await sleep(std::chrono::milliseconds(2000 + tests::random::get_int<unsigned>(8000)));
+            if (std::chrono::steady_clock::now() >= _deadline) {
+                break;
+            }
+            auto& host = hosts[tests::random::get_int<size_t>(hosts.size() - 1)];
+            auto o = tests::random::get_int<unsigned>(2);
+            std::exception_ptr ep;
+            int code = 0;
+            sstring body;
+            try {
+                if (o == 0) {
+                    std::tie(code, body) = co_await rest_call(host, "POST", "/storage_service/keyspace_flush/ks");
+                } else if (o == 1) {
+                    std::tie(code, body) = co_await rest_call(host, "POST", "/storage_service/keyspace_compaction/ks");
+                } else if (tablets) {
+                    std::tie(code, body) = co_await rest_call(host, "POST",
+                            "/storage_service/tablets/repair?ks=ks&table=cf0&tokens=all&await_completion=true");
+                } else {
+                    std::tie(code, body) = co_await rest_call(host, "POST", "/storage_service/repair_async/ks");
+                    if (code == 200) {
+                        auto id = body;
+                        boost::algorithm::trim(id);
+                        // Waits up to 60 s per poll.
+                        do {
+                            std::tie(code, body) = co_await rest_call(host, "GET",
+                                    seastar::format("/storage_service/repair_status/?id={}&timeout=60", id));
+                        } while (code == 200 && body.find("RUNNING") != sstring::npos);
+                        if (code == 200 && body.find("SUCCESSFUL") == sstring::npos) {
+                            code = 0;
+                        }
+                    }
+                }
+            } catch (...) {
+                ep = std::current_exception();
+            }
+            auto& [done, failed] = _maintenance[names[o]];
+            if (!ep && code == 200) {
+                ++done;
+                fmt::print("Maintenance: {} on {}\n", names[o], host);
+            } else {
+                ++failed;
+                fmt::print("Maintenance: {} on {} failed: {}\n", names[o], host,
+                        ep ? fmt::format("{}", ep) : fmt::format("{} {}", code, body.substr(0, 200)));
+            }
+        }
+    }
+
     void report() {
         fmt::print("Mixed: {} workers; writes {}, reads {}, deletes {}, batches {}, scans {}, counter writes {},"
                 " counter reads {}, schema changes {}; {} errors\n", _workers, _done[write], _done[read], _done[del],
                 _done[batch], _done[scan], _done[counter_write], _done[counter_read], _done[schema], _errors);
         fmt::print("Register: {} writes acknowledged, {} reads checked during the workload\n", _acks, _checks);
         fmt::print("Re-prepared: {} times\n", _reprepares);
+        if (_cfg.sweep) {
+            fmt::print("Sweeps: {} of all registers\n", _sweeps);
+        }
+        for (auto& [name, n] : _maintenance) {
+            fmt::print("Maintenance done: {} {}, {} failed\n", name, n.first, n.second);
+        }
         for (auto& [kind, n] : _error_kinds) {
             fmt::print("Errors: {} x {}\n", n, kind);
         }
@@ -1807,6 +1965,8 @@ std::function<int(int, char**)> perf_cql_raw(std::function<int(int, char**)> scy
             ("topology", bpo::value<std::string>()->default_value(""), "topology operations during the workload, as seconds:operation:host,... (operations: decommission)")
             ("keyspace-options", bpo::value<std::string>()->default_value(""), "appended to CREATE KEYSPACE, e.g. \"AND consistency = 'global'\"")
             ("lwt", bpo::value<bool>()->default_value(false), "register workload: write with LWT (UPDATE ... IF EXISTS) and read at SERIAL")
+            ("maintenance", bpo::value<bool>()->default_value(false), "mixed workload: flush, major compaction or repair on a random server every 2 to 10 seconds")
+            ("sweep", bpo::value<bool>()->default_value(false), "mixed workload: a fiber reads every register again and again during the workload")
             ("workers", bpo::value<unsigned>()->default_value(0), "mixed workload: concurrent workers (0: 3 to 6, decided)")
             ("mix", bpo::value<std::string>()->default_value(""), "mixed workload: operation weights, as op=weight,... (write, read, delete, batch, scan, counter_write, counter_read, schema)")
             ("client-timestamps", bpo::value<bool>()->default_value(false), "register workload: plain writes carry client timestamps, increasing per register (for skewed server clocks)")
@@ -1833,6 +1993,8 @@ std::function<int(int, char**)> perf_cql_raw(std::function<int(int, char**)> scy
         c.verify = vm["verify"].as<bool>();
         c.keyspace_options = vm["keyspace-options"].as<std::string>();
         c.lwt = vm["lwt"].as<bool>();
+        c.maintenance = vm["maintenance"].as<bool>();
+        c.sweep = vm["sweep"].as<bool>();
         c.client_timestamps = vm["client-timestamps"].as<bool>();
         c.workers = vm["workers"].as<unsigned>();
         c.mix = vm["mix"].as<std::string>();
