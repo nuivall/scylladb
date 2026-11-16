@@ -467,10 +467,14 @@ def replay(args):
 def comparable_output(path):
     """A node's output without what legitimately differs between a run and
     its replay: the pid, backtrace addresses (ASLR), and the hardware
-    counters perf tools report (instructions and cycles per operation)."""
+    counters perf tools report (instructions and cycles per operation), and
+    the branch point's wait."""
     keep = []
     skip = 0
-    for line in path.read_text(errors="replace").splitlines():
+    # A branch's run waited at the branch point for its salt, and said so
+    # (on stderr, so maybe mid-line); its replay had the salt from the start.
+    text = re.sub(r"sim - branch point at \d+ms: waiting for a salt in \S+\n", "", path.read_text(errors="replace"))
+    for line in text.splitlines():
         if skip:
             skip -= 1
             continue
