@@ -563,6 +563,9 @@ async def test_large_partition_detector_with_node_stop(manager: ScyllaClusterMan
     await validate_log_warnings(c, state, "partition", TABLE)
     await manager.server_start(node2.server_id)
     await manager.servers_see_each_other(c.servers)
+    # The node serves before it applies the group0 schema changes made while
+    # it was down: without the barrier, the repair may find no tables.
+    await read_barrier(manager.api, node2.ip_addr)
     await run_nodetool(manager, node2, "repair")
     extra += await trigger_compaction_by_data_write_and_flush(c, "partition", partition_num + extra)
     state = await validate_system_table(c, "partition", TABLE, partition_num, expected)
